@@ -1,0 +1,7 @@
+# fx fy cx cy / k1 k2 p1 p2 k3 / width height / depth scale (m per unit) / min max depth (m) / baseline (m)
+517.3 516.5 318.6 255.3
+0.2624 -0.9531 -0.0054 0.0026 1.1633
+640 480
+0.0002
+0.3 10
+0.08
