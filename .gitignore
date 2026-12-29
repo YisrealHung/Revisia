@@ -1,5 +1,5 @@
 build/
 out/
 __pycache__/
-*.bin
 *.voc
+!vocabulary/*.voc

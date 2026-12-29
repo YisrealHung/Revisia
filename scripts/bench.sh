@@ -2,7 +2,7 @@
 # Copyright 2026 Revisia contributors. SPDX-License-Identifier: Apache-2.0
 # bench.sh OUT ROUNDS "seqs" [revisia_run options]: up to JOBS (default 4) runs at once, 4 cores each.
 # TUM = folder with the TUM sequences, REC = folder with own recordings orbbec_*, V = vocabulary, B = build folder.
-S=$(cd "$(dirname "$0")/.." && pwd); B=${B:-$S/build}; V=${V:-$S/voc.bin}; TUM=${TUM:-$HOME/tum}; REC=${REC:-$HOME/datasets}
+S=$(cd "$(dirname "$0")/.." && pwd); B=${B:-$S/build}; V=${V:-$S/vocabulary/indoor.voc}; TUM=${TUM:-$HOME/tum}; REC=${REC:-$HOME/datasets}
 out=$S/out/$1; rounds=$2; seqs=$3; shift 3; mkdir -p "$out"
 one() { slot=$1; r=$2; s=$3; shift 3
   case $s in room_loop*) q=$REC/orbbec_$s; rig=orbbec;; *) q=$TUM/rgbd_dataset_freiburg$s; rig=fr${s:0:1};; esac

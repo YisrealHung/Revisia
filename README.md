@@ -216,24 +216,15 @@ DEPS=~/vcpkg_installed/x64-linux scripts/build.sh     # 用 vcpkg 裝好的套�
 
 ## 使用方式
 
-### 1. 訓練字典
-
-儲存庫沒有附字典檔，要先訓練一次，之後可以重複使用。用和使用環境類似的錄影效果較好：
+### 1. 執行
 
 ```bash
-build/revisia_vocab voc.bin 6 錄影資料夾1 錄影資料夾2     # 每 6 張取 1 張
-```
-
-上面的結果用自己的兩段室內錄影訓練（894 張），沒有用到 TUM。
-
-### 2. 執行
-
-```bash
-build/revisia_run <TUM 序列資料夾> config/fr1.txt voc.bin out/fr1_desk
+mkdir -p out
+build/revisia_run <TUM 序列資料夾> config/fr1.txt vocabulary/indoor.voc out/fr1_desk
 python3 scripts/evaluate.py <TUM 序列資料夾>/groundtruth.txt out/fr1_desk.on out/fr1_desk.ref
 ```
 
-資料夾使用 TUM RGB-D 格式：`rgb.txt`、`depth.txt` 與對應的影像。輸出的資料夾要先建立。
+資料夾使用 TUM RGB-D 格式：`rgb.txt`、`depth.txt` 與對應的影像。
 
 | 輸出 | 內容 |
 | --- | --- |
@@ -251,6 +242,16 @@ python3 scripts/evaluate.py <TUM 序列資料夾>/groundtruth.txt out/fr1_desk.o
 | `--split T` | 第 T 秒強制開新地圖，用來測試合併 |
 | `--trace` | 印出地點辨識每個候選的結果 |
 
+### 2. 字典
+
+附的 `vocabulary/indoor.voc` 可以直接使用，上面的結果都是用它跑的。它用自己的兩段室內錄影訓練（894 張影像、97,069 個單字），沒有用到 TUM；檔案裡只有特徵的數值，沒有影像。
+
+使用環境差很多時（例如戶外），可以用自己的錄影重新訓練：
+
+```bash
+build/revisia_vocab my.voc 6 錄影資料夾1 錄影資料夾2     # 每 6 張取 1 張
+```
+
 ### 3. 相機設定
 
 `config/` 有 TUM 三台相機與 Orbbec 的範例。每個檔案依序是：
@@ -267,7 +268,7 @@ k1 k2 p1 p2 k3
 ### 4. 批次評測
 
 ```bash
-TUM=~/tum V=voc.bin scripts/bench.sh 名稱 3 "1_xyz 1_desk"   # 每條 3 次，結果在 out/名稱
+TUM=~/tum scripts/bench.sh 名稱 3 "1_xyz 1_desk"   # 每條 3 次，結果在 out/名稱
 TUM=~/tum python3 scripts/summary.py out/名稱
 ```
 
@@ -287,6 +288,7 @@ src/optimizer                位姿最佳化、BA、位姿圖
 src/common.hpp               相機模型與所有參數
 apps/                        revisia_run、revisia_vocab
 config/                      相機設定
+vocabulary/                  訓練好的字典
 tests/                       單元測試，以及合成房間的完整流程測試
 scripts/                     建置、評測、相似度比對
 ```
@@ -302,7 +304,7 @@ scripts/                     建置、評測、相似度比對
 另外參考：ORB 特徵（Rublee 2011）、詞袋地點辨識（Gálvez-López & Tardós 2012）、SQPnP（Terzakis & Lourakis 2020）、RANSAC（Fischler & Bolles 1981）、Bundle Adjustment（Triggs 2000）。
 
 - 本專案以 [Apache-2.0](LICENSE) 授權。ORB 描述子、FAST 與 SQPnP 使用 OpenCV（Apache-2.0），線性代數使用 Eigen（MPL-2.0），最佳化是自己寫的。
-- 不連結、不包含 ORB-SLAM3（GPLv3）、g2o 或 DBoW2，也不使用 `ORBvoc.txt`。ORB-SLAM3 只當作外部評測對象。
+- 不連結、不包含 ORB-SLAM3（GPLv3）、g2o 或 DBoW2，也不使用 `ORBvoc.txt`；附的字典是自己訓練的，同樣以 Apache-2.0 授權。ORB-SLAM3 只當作外部評測對象。
 - 程式由 AI 模型依論文撰寫，過程中沒有開啟 ORB-SLAM3 的原始碼。模型的訓練資料可能包含公開的程式碼，所以不宣稱是「無塵室」實作。
 - 另外用 `scripts/similarity.py` 比對過兩份程式，標準在執行前就定好：
 
