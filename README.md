@@ -131,7 +131,7 @@ $$s(a,b) = 1 - \tfrac{1}{2}\lVert a - b \rVert_1$$
 
 位姿圖只用重要的連結：生成樹、共同看到 100 個點以上的關鍵幀，以及迴路。因為 RGB-D 的尺度已知，位姿圖用 6 個自由度，不需要修正尺度：
 
-$$\min_{T} \sum_{(i,j)} \left\lVert \log\left(\hat{T}_{ij}\, T_j\, T_i^{-1}\right) \right\rVert^2$$
+$$\min_{T} \sum_{(i,j)} \left\lVert \log\left(\hat{T}_{ij} T_j T_i^{-1}\right) \right\rVert^2$$
 
 程式：[loop.cpp](src/loop.cpp)
 
