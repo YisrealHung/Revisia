@@ -1,5 +1,6 @@
 // Copyright 2026 Revisia contributors. SPDX-License-Identifier: Apache-2.0
 // revisia_run FOLDER RIG VOCAB OUT [--fast] [--sync] [--trace] [--no-loop] [--no-gba] [--split T] [--max N]
+//   [--load MAP] [--localize] [--save MAP]
 // Frames are fed at camera speed unless --fast or --sync is given.
 #include <chrono>
 #include <cstdio>
@@ -21,6 +22,7 @@ int main(int argc, char** argv) {
   bool fast = false;
   double split = -1;
   size_t maxN = SIZE_MAX;
+  std::string loadPath, savePath, why;
   for (int i = 5; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--fast") fast = true;
@@ -30,9 +32,14 @@ int main(int argc, char** argv) {
     else if (a == "--no-gba") cfg.globalBA = false;
     else if (a == "--kf-min-obs" && i + 1 < argc) cfg.kfRefMinObs = std::stoi(argv[++i]);
     else if (a == "--split" && i + 1 < argc) split = std::stod(argv[++i]);
+    else if (a == "--load" && i + 1 < argc) loadPath = argv[++i];
+    else if (a == "--save" && i + 1 < argc) savePath = argv[++i];
+    else if (a == "--localize") cfg.localizeOnly = true;
     else if (a == "--max" && i + 1 < argc) maxN = std::stoul(argv[++i]);
     else return std::fprintf(stderr, "unknown option %s\n", a.c_str()), 2;
   }
+  if (cfg.localizeOnly && (loadPath.empty() || !savePath.empty()))
+    return std::fprintf(stderr, "--localize needs --load and does not change the map, so --save is of no use\n"), 2;
   Rig rig;
   revisia::Vocabulary voc;
   if (!readRig(argv[2], rig)) return std::fprintf(stderr, "cannot read %s\n", argv[2]), 1;
@@ -41,6 +48,11 @@ int main(int argc, char** argv) {
   if (data.size() > maxN) data.resize(maxN);
   if (data.empty()) return std::fprintf(stderr, "no images in %s\n", argv[1]), 1;
   revisia::System sys(cfg, rig.cam, voc);
+  if (!loadPath.empty()) {
+    const auto t = Clock::now();
+    if (!sys.loadMap(loadPath, &why)) return std::fprintf(stderr, "cannot load the map: %s\n", why.c_str()), 1;
+    std::printf("map loaded in %.0f ms\n", since(t));
+  }
   std::vector<double> ms;
   int late = 0, tracked = 0;
   using Img = std::pair<cv::Mat, cv::Mat>;
@@ -62,7 +74,22 @@ int main(int argc, char** argv) {
     ms.push_back(since(t));
   }
   const double wall = since(start) / 1000;
+  if (!loadPath.empty()) {
+    size_t known = 0;
+    double first = -1;
+    for (auto& f : sys.log())
+      if (f.ok && f.mapId == 0 && f.diag.onMap) {
+        if (!known++) first = f.ts - data[0].ts;
+      }
+    std::printf("on saved map 0: %zu of %zu frames, the first after %.2f s\n", known, sys.log().size(), first);
+  }
   sys.finish();
+  if (!savePath.empty()) {
+    const auto t = Clock::now();
+    if (!sys.saveMap(savePath, &why)) return std::fprintf(stderr, "cannot save the map: %s\n", why.c_str()), 1;
+    std::printf("map saved in %.0f ms\n", since(t));
+    if (why != "1") std::printf("WARNING: %s unconnected maps saved; only poses in map 0 are in its coordinates\n", why.c_str());
+  }
   const std::string out = argv[4];
   FILE *on = std::fopen((out + ".on").c_str(), "w"), *ref = std::fopen((out + ".ref").c_str(), "w");
   if (!on || !ref) return std::fprintf(stderr, "cannot write %s\n", argv[4]), 1;
@@ -76,13 +103,13 @@ int main(int argc, char** argv) {
   if (!csv) return std::fprintf(stderr, "cannot write %s\n", argv[4]), 1;
   std::fprintf(csv, "ts,ok,map,motion_attempt,motion_matches,motion_inliers,local_kfs,local_points,local_visible,"
                     "local_matches,inliers,inliers_depth,inliers_old10kf,relocalized,keyframe,ms_extract,ms_motion,"
-                    "ms_local,ms_total\n");
+                    "ms_local,ms_total,on_map\n");
   for (auto& f : sys.log()) {
     const auto& d = f.diag;
-    std::fprintf(csv, "%.6f,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%.2f,%.2f,%.2f,%.2f\n", f.ts, f.ok, f.mapId,
+    std::fprintf(csv, "%.6f,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%.2f,%.2f,%.2f,%.2f,%d\n", f.ts, f.ok, f.mapId,
                  d.motionAttempt, d.motionMatches, d.motionInliers, d.localKfs, d.localPoints, d.localVisible,
                  d.localMatches, d.inliers, d.inliersDepth, d.inliersOld, d.relocalized, d.keyframe, d.msExtract,
-                 d.msMotion, d.msLocal, d.msTotal);
+                 d.msMotion, d.msLocal, d.msTotal, f.ok && d.onMap);
   }
   std::fclose(csv);
   std::fclose(on);

@@ -355,6 +355,18 @@ void System::mergeMaps(KeyFrame* ka, Candidate& c) {  // [C] Sec. VI-B
     Mm = c.km->map;
     // 1. Bring the active map into the frame of the matched one. With a rigid transform the whole
     //    map can move at once; [C] moves the window first because of Sim(3) in the monocular case.
+    if (Ma->saved && (!Mm->saved || Ma->id < Mm->id)) {
+      // [own] The coordinates of a saved map must not change: move the matched map to them instead,
+      // after which the two agree, and let it take over the number.
+      const SE3 back = c.G.inverse();
+      for (auto* k : Mm->kfs) k->setPose(k->Tcw * back);
+      for (auto* p : Mm->mps) p->pos = c.G * p->pos, p->normal = c.G.q * p->normal;
+      Mm->gravity = c.G.q * Mm->gravity;
+      std::swap(Ma->id, Mm->id);
+      c.G = SE3();
+    }
+    Mm->saved = Mm->saved || Ma->saved;
+    Ma->saved = false;
     const SE3 Ginv = c.G.inverse();
     for (auto* k : Ma->kfs) k->setPose(k->Tcw * c.G);
     if (Ma->imuStage > Mm->imuStage) {  // keep the better inertial calibration

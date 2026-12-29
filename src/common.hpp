@@ -130,6 +130,9 @@ struct Config {
   int maxInertialFullBA = 150; // [own] keyframes; [C]: full inertial BA only below a threshold
   bool loopClosing = true;
   bool globalBA = true;
+  bool localizeOnly = false;   // [B] Sec. III-F: keep a loaded map as it is, no new keyframes
+  double minMapCover = 0.5;    // [own] part of the image the map must cover to decide the pose alone
+  int relocalizeEvery = 5;     // [own] frames between attempts to get back on the map in that mode
   bool trace = false;          // print why place recognition candidates fail
   bool synchronous = false;    // run all threads' work inline, for repeatable tests
 };

@@ -17,6 +17,7 @@ namespace revisia {
 struct TrackResult {
   bool ok = false;
   bool predicted = false;  // from the IMU alone: too few map points were seen
+  bool onMap = true;       // false: carried on from frame to frame beside a fixed map, so it drifts
   int mapId = -1, inliers = 0;
   SE3 Tcw;
 };
@@ -26,7 +27,7 @@ struct FrameDiag {
   int motionMatches = 0, motionInliers = 0;    // of the last attempt made
   int localKfs = 0, localPoints = 0, localVisible = 0, localMatches = 0;
   int inliers = 0, inliersDepth = 0, inliersOld = 0;  // old: not tracked for more than 10 keyframes
-  bool relocalized = false, keyframe = false, predicted = false;
+  bool relocalized = false, keyframe = false, predicted = false, onMap = true;
   double msExtract = 0, msMotion = 0, msLocal = 0, msTotal = 0;  // msTotal includes waiting for the lock
 };
 struct FrameLog {
@@ -55,6 +56,13 @@ class System {
   void startNewMap();  // as after a long loss; the old map stays in the Atlas
   void finish();       // wait until all queued work is done and stop the threads
   const std::vector<FrameLog>& log() const { return log_; }
+  // The maps as a file (mapfile.cpp). Save after finish(); load before the first image. After loading,
+  // the first images are looked up in the maps; a pose with mapId 0 is in the coordinates of the
+  // first saved map. If they are not recognised, a new map is started and merged once it is.
+  // After a successful save, *why is the number of maps in the file; more than one means that parts of
+  // the site were not connected and have coordinates of their own.
+  bool saveMap(const std::string& path, std::string* why = nullptr);
+  bool loadMap(const std::string& path, std::string* why = nullptr);
   // Pose of a logged frame after all corrections; false if its map was dropped.
   bool refined(const FrameLog& f, SE3& Tcw, int& mapId);
   Stats stats;
@@ -73,6 +81,8 @@ class System {
   KeyFrame* insertKeyFrame(Frame& f);
   void leaveMap();
   int dropOutliers(Frame& f);
+  void makeTemporaryPoints(Frame& f);
+  double mapCover(const Frame& f) const;
   // inertial.cpp
   void integrate(double t0, double t1, Preintegrated& p);
   bool imuReady() const { return imuOn_ && atlas.active && atlas.active->imuStage > 0; }
@@ -123,6 +133,7 @@ class System {
   OrbExtractor orb_;
   State state_ = State::NoMap;
   Frame last_;
+  std::deque<MapPoint> temporary_;  // localizeOnly: points of last_ from its depth, in no map (ref is null)
   FrameDiag diag_;
   SE3 velocity_;
   bool hasVelocity_ = false;

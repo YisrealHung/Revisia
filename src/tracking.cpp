@@ -54,19 +54,35 @@ TrackResult System::track(const cv::Mat& gray, const cv::Mat& depth, double ts) 
     --atlas.trackingWaits;
     bool ok = false;
     if (state_ == State::NoMap) {
-      ok = initialize(f);
+      ok = !cfg_.localizeOnly && initialize(f);
       if (ok) inserted = lastKf_;
     } else {
-      Atlas::resolveRef(last_.ref, last_.Tcr);
-      const SE3 now = last_.Tcr * last_.ref->Tcw;  // follow corrections made since the last frame
-      last_.body.v = (now.q.conjugate() * last_.Tcw.q) * last_.body.v;
-      last_.Tcw = now;
+      if (last_.ref) {
+        Atlas::resolveRef(last_.ref, last_.Tcr);
+        const SE3 now = last_.Tcr * last_.ref->Tcw;  // follow corrections made since the last frame
+        last_.body.v = (now.q.conjugate() * last_.Tcw.q) * last_.body.v;
+        last_.Tcw = now;
+      }
+      if (state_ == State::Lost && lostSince_ < 0) lostSince_ = ts;  // first image after loading a map
       if (imuOn_) prepareImu(f);
       if (state_ == State::Ok) {
         const double t1 = nowMs();
         ok = trackMotion(f);
         diag_.msMotion = nowMs() - t1;
         ok = ok && trackLocalMap(f);
+        if (ok && !diag_.onMap && frameId_ % cfg_.relocalizeEvery == 0) {  // beside the map: look for it
+          Frame g = f;
+          Map* const now = atlas.active;
+          std::fill(g.mps.begin(), g.mps.end(), nullptr);
+          if (relocalize(g) && trackLocalMap(g) && diag_.onMap) {
+            f = std::move(g);
+            diag_.relocalized = true;
+            ++stats.relocalized;
+            lastRelocFrame_ = frameId_;
+            hasVelocity_ = false;
+            event("back on map " + std::to_string(atlas.active->id));
+          } else diag_.onMap = false, atlas.active = now;
+        }
         if (imuReady()) {  // [C] short-term lost: go on with the IMU for up to 5 s
           if (!ok) ok = recoverWithImu(f);
           if (ok) visualLostSince_ = -1;
@@ -108,7 +124,7 @@ TrackResult System::track(const cv::Mat& gray, const cv::Mat& depth, double ts) 
           event("tracking lost");
         }
         // With an IMU the 5 s are over: a new map at once.
-        if (ts - lostSince_ > cfg_.lostSecondsNewMap || imuReady()) {
+        if (!cfg_.localizeOnly && (ts - lostSince_ > cfg_.lostSecondsNewMap || imuReady())) {
           leaveMap();
           ok = initialize(f);
           if (ok) inserted = lastKf_;
@@ -127,6 +143,8 @@ TrackResult System::track(const cv::Mat& gray, const cv::Mat& depth, double ts) 
       for (size_t i = 0; i < f.mps.size(); ++i) res.inliers += f.mps[i] != nullptr;
       l.ref = f.ref;
       l.Tcr = f.Tcr;
+      res.onMap = diag_.onMap;
+      if (cfg_.localizeOnly) makeTemporaryPoints(f);
       last_ = std::move(f);
     }
     diag_.keyframe = inserted != nullptr;
@@ -171,6 +189,41 @@ int System::dropOutliers(Frame& f) {
     n += f.mps[i] != nullptr;
   }
   return n;
+}
+
+// [B] Sec. III-F: with a fixed map, the close points of the last image carry the pose on where the
+// map has none. They live for one frame only.
+void System::makeTemporaryPoints(Frame& f) {
+  std::deque<MapPoint> next;
+  const SE3 Twc = f.Tcw.inverse();
+  for (size_t i = 0; i < f.kps.size(); ++i) {
+    if (f.mps[i] && f.mps[i]->ref) continue;  // a point of the map
+    f.mps[i] = nullptr;
+    if (f.depth[i] <= 0 || f.depth[i] > cfg_.closeFactor * cam_.baseline) continue;
+    MapPoint& p = next.emplace_back();
+    p.pos = Twc * f.unproject(cam_, int(i));
+    p.desc = f.desc[i];
+    const double d = (p.pos - Twc.t).norm();
+    p.normal = (p.pos - Twc.t) / d;
+    p.dMax = d * std::pow(cfg_.scale, f.kps[i].octave);
+    p.dMin = p.dMax / std::pow(cfg_.scale, cfg_.levels - 1);
+    f.mps[i] = &p;
+  }
+  temporary_.swap(next);
+}
+
+// Part of the image, in cells that hold any feature, where inliers of the map lie. A few points at
+// one edge, as when leaving the map, fix the pose badly however many they are.
+double System::mapCover(const Frame& f) const {
+  constexpr int nx = 8, ny = 6;
+  std::array<char, nx * ny> cell{};
+  for (size_t i = 0; i < f.kps.size(); ++i) {
+    const int x = std::clamp(int(f.kps[i].pt.x * nx / float(cam_.width)), 0, nx - 1);
+    const int y = std::clamp(int(f.kps[i].pt.y * ny / float(cam_.height)), 0, ny - 1);
+    cell[size_t(y * nx + x)] |= f.mps[i] && f.mps[i]->ref && !f.outlier[i] ? 3 : 1;
+  }
+  const auto known = std::count(cell.begin(), cell.end(), 3);
+  return double(known) / double(std::max<long>(1, known + std::count(cell.begin(), cell.end(), 1)));
 }
 
 bool System::trackMotion(Frame& f) {
@@ -255,7 +308,7 @@ bool System::relocalize(Frame& f) {
     if (k->map != atlas.active) {  // continue in the map that was recognised
       Map* old = atlas.active;
       atlas.active = k->map;
-      if (int(old->kfs.size()) < cfg_.minMapKeyFrames) atlas.dropMap(old), ++stats.dropped;
+      if (!old->saved && int(old->kfs.size()) < cfg_.minMapKeyFrames) atlas.dropMap(old), ++stats.dropped;
     }
     f.ref = k;
     return true;
@@ -266,6 +319,12 @@ bool System::relocalize(Frame& f) {
 
 bool System::trackLocalMap(Frame& f) {  // [A] Sec. V-D
   const double t0 = nowMs();
+  diag_.onMap = true;
+  std::vector<MapPoint*> temp(f.mps.size(), nullptr);  // set aside: they must not take a map point's feature
+  bool haveTemp = false;
+  if (cfg_.localizeOnly)
+    for (size_t i = 0; i < f.mps.size(); ++i)
+      if (f.mps[i] && !f.mps[i]->ref) temp[i] = f.mps[i], f.mps[i] = nullptr, haveTemp = true;
   std::map<KeyFrame*, int, bool (*)(KeyFrame*, KeyFrame*)> votes(kfLess);
   for (auto*& p : f.mps) {
     while (p && p->replaced) p = p->replaced;
@@ -273,7 +332,8 @@ bool System::trackLocalMap(Frame& f) {  // [A] Sec. V-D
     if (p)
       for (auto& [k, i] : p->obs) ++votes[k];
   }
-  if (votes.empty()) return false;
+  if (votes.empty() && !haveTemp) return false;
+  if (votes.empty()) f.ref = last_.ref;
   std::vector<KeyFrame*> k1;
   int best = 0;
   for (auto& [k, n] : votes) {
@@ -310,7 +370,21 @@ bool System::trackLocalMap(Frame& f) {  // [A] Sec. V-D
   }
   diag_.localKfs = int(local.size());
   diag_.localPoints = int(pts.size());
-  optimizeFrame(f);
+  if (cfg_.localizeOnly) {
+    // The map alone decides the pose where it covers enough of the image, so that no drift enters.
+    // Elsewhere its points and the temporary ones are used together.
+    const SE3 start = f.Tcw;
+    const auto fromMap = f.mps;
+    const auto matched = f.mps.size() - size_t(std::count(f.mps.begin(), f.mps.end(), nullptr));
+    if (int(matched) < cfg_.minLocalInliers || optimizeFrame(f) < cfg_.minLocalInliers || mapCover(f) < cfg_.minMapCover) {
+      f.Tcw = start;
+      f.mps = fromMap;
+      for (size_t i = 0; i < f.mps.size(); ++i)
+        if (!f.mps[i]) f.mps[i] = temp[i];
+      optimizeFrame(f);
+      diag_.onMap = false;
+    }
+  } else optimizeFrame(f);
   const int n = dropOutliers(f);
   diag_.inliers = n;
   diag_.inliersDepth = diag_.inliersOld = 0;
@@ -327,6 +401,7 @@ bool System::trackLocalMap(Frame& f) {  // [A] Sec. V-D
 }
 
 bool System::needKeyFrame(const Frame& f) {
+  if (cfg_.localizeOnly) return false;
   const bool relocated = frameId_ - lastRelocFrame_ <= cfg_.kfMaxGapFrames;  // [A] condition 1
   if (relocated && atlas.active->kfs.size() > size_t(cfg_.kfMaxGapFrames)) return false;
   int tracked = 0, compared = 0, close = 0, creatable = 0;
@@ -378,7 +453,7 @@ KeyFrame* System::insertKeyFrame(Frame& f) {
 void System::leaveMap() {
   Map* m = atlas.active;
   // [C] a map lost within 15 s after the IMU initialisation is not reliable.
-  if (int(m->kfs.size()) < cfg_.minMapKeyFrames || (m->imuStage > 0 && now_ - m->imuTime < 15)) {
+  if ((!m->saved && int(m->kfs.size()) < cfg_.minMapKeyFrames) || (m->imuStage > 0 && now_ - m->imuTime < 15)) {
     atlas.dropMap(m);
     ++stats.dropped;
     event("map " + std::to_string(m->id) + " dropped");

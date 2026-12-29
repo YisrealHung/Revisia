@@ -1,8 +1,10 @@
 // Copyright 2026 Revisia contributors. SPDX-License-Identifier: Apache-2.0
 // End-to-end checks on rendered images: a camera turns a full circle inside a textured room.
-// Usage: revisia_system_tests loop|merge|kidnap|imu|dark
+// Usage: revisia_system_tests loop|merge|kidnap|imu|dark, or with a saved map reload|localize|rejoin|absorb
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <opencv2/imgproc.hpp>
 #include <random>
 
@@ -58,6 +60,91 @@ struct Room {
   }
 };
 
+static void checkMap(const System& s) {
+  for (auto* k : s.atlas.active->kfs) {  // the spanning tree must reach the root from every keyframe
+    int steps = 0;
+    const KeyFrame* q = k;
+    for (; q->parent && steps < 10000; q = q->parent, ++steps)
+      CHECK(q->parent->children.count(const_cast<KeyFrame*>(q)) && !q->parent->bad);
+    CHECK(q == s.atlas.active->root);
+  }
+  for (auto* p : s.atlas.active->mps)
+    for (auto& [k, i] : p->obs) CHECK(!k->bad && k->mps[size_t(i)] == p && k->map == s.atlas.active);
+}
+
+// A map of the first 81 images (about 170 degrees of the turn) is saved, then used by a second system.
+// Poses are compared in the coordinates of the first one.
+//   reload    starts inside the map and extends it
+//   localize  the same with the map fixed: the unmapped part is bridged from frame to frame
+//   rejoin    starts outside the map, so a new map is made and later merged into the saved one
+//   absorb    makes a new map outside, is moved back into the saved map, and meets the new one again
+static void savedMap(const std::string& mode, Config cfg, const Room& room, const Vocabulary& voc, const std::vector<SE3>& gt,
+                     const std::vector<cv::Mat>& gray, const std::vector<cv::Mat>& depth) {
+  const std::string path = (std::filesystem::temp_directory_path() / ("revisia_test_" + mode + ".map")).string();
+  std::string why;
+  System a(cfg, room.cam, voc);
+  for (size_t i = 0; i <= 80; ++i) CHECK(a.track(gray[i], depth[i], double(i) / 30).ok);
+  a.finish();
+  CHECK(a.saveMap(path, &why));
+  const size_t kfs = a.atlas.active->kfs.size(), pts = a.atlas.active->mps.size();
+  if (mode == "localize") cfg.localizeOnly = true;
+  if (mode == "rejoin" || mode == "absorb") cfg.lostSecondsNewMap = 0.2;
+  {  // files that must be refused, without harm
+    std::ifstream f(path, std::ios::binary);
+    const std::string s((std::istreambuf_iterator<char>(f)), {});
+    const auto refused = [&](std::string t, const Camera& cam) {
+      std::ofstream(path + ".bad", std::ios::binary).write(t.data(), std::streamsize(t.size()));
+      System x(cfg, cam, voc);
+      return !x.loadMap(path + ".bad", &why) && !x.atlas.active;
+    };
+    std::string flipped = s;
+    flipped[s.size() / 2] = char(flipped[s.size() / 2] ^ 1);
+    Camera other = room.cam;
+    other.fx += 1;
+    CHECK(refused("", room.cam) && refused(s.substr(0, 20), room.cam) && refused(s.substr(0, s.size() - 9), room.cam));
+    CHECK(refused(flipped, room.cam) && refused(s + "x", room.cam) && refused(s, other));
+    std::filesystem::remove(path + ".bad");
+  }
+  System b(cfg, room.cam, voc);
+  CHECK(b.loadMap(path, &why));
+  if (failures) return void(std::printf("%s\n", why.c_str()));
+  CHECK(b.atlas.active->kfs.size() == kfs && b.atlas.active->mps.size() == pts);
+  for (auto i = a.atlas.active->kfs.begin(), j = b.atlas.active->kfs.begin(); i != a.atlas.active->kfs.end(); ++i, ++j)
+    CHECK(((*i)->Tcw.center() - (*j)->Tcw.center()).norm() < 1e-9 && (*i)->bow == (*j)->bow);
+  checkMap(b);
+  std::vector<size_t> way;
+  const size_t from = mode == "rejoin" || mode == "absorb" ? 110 : 20;
+  if (mode == "absorb") {
+    for (size_t i = 110; i <= 140; ++i) way.push_back(i);
+    for (size_t i = 20; i < gt.size(); ++i) way.push_back(i);
+  } else for (size_t i = from; i < gt.size(); ++i) way.push_back(i);
+  double worst = 0, worstBeside = 0;
+  int none = 0, other = 0, beside = 0, late = 0;
+  for (size_t n = 0; n < way.size(); ++n) {
+    const size_t i = way[n];
+    const auto r = b.track(gray[i], depth[i], 100 + double(n) / 30);
+    if (!r.ok) { ++none; continue; }
+    if (r.mapId != 0) { ++other; continue; }
+    const double e = (r.Tcw.center() - (gt[i] * gt[0].inverse()).center()).norm();
+    if (r.onMap) worst = std::max(worst, e);
+    else ++beside, worstBeside = std::max(worstBeside, e), late += n + 40 > way.size();
+  }
+  b.finish();
+  for (auto& e : b.events) std::printf("  %s\n", e.c_str());
+  std::printf("%s: %zu frames, no pose %d, in another map %d, beside the map %d; worst error %.4f m on the map, %.4f m beside it; "
+              "keyframes %zu -> %zu, merges %d\n", mode.c_str(), way.size(), none, other, beside, worst, worstBeside, kfs,
+              b.atlas.active->kfs.size(), b.stats.merges);
+  checkMap(b);
+  CHECK(b.atlas.active->id == 0 && worst < 0.05);
+  if (mode == "reload") CHECK(none == 0 && other == 0 && b.stats.newMaps == 0 && b.atlas.active->kfs.size() > kfs);
+  if (mode == "localize") {
+    CHECK(none == 0 && other == 0 && beside > 20 && late == 0 && worstBeside < 0.1);
+    CHECK(b.stats.keyframes == 0 && b.atlas.active->kfs.size() == kfs && b.atlas.active->mps.size() == pts);
+  }
+  if (mode == "rejoin" || mode == "absorb") CHECK(b.stats.newMaps == 1 && b.stats.merges == 1 && other > 0 && none < 10);
+  std::filesystem::remove(path);
+}
+
 int main(int argc, char** argv) {
   const std::string mode = argc > 1 ? argv[1] : "loop";
   const unsigned s0 = argc > 3 ? unsigned(std::atoi(argv[3])) : 9;
@@ -87,6 +174,11 @@ int main(int argc, char** argv) {
     cv::Mat g, z;
     for (int i = 0; i < 40; ++i) other.render(gt[size_t(i * 4)], g, z, rng), orb.extract(g, k, d[size_t(i)]);
     voc.train(d, 10, 4);
+  }
+  if (mode == "reload" || mode == "localize" || mode == "rejoin" || mode == "absorb") {
+    savedMap(mode, cfg, room, voc, gt, gray, depth);
+    std::printf(failures ? "%d checks failed\n" : "passed\n", failures);
+    return failures != 0;
   }
   System sys(cfg, room.cam, voc);
   const bool imu = mode == "imu" || mode == "dark";
@@ -171,16 +263,7 @@ int main(int argc, char** argv) {
   }
   if (mode == "merge") CHECK(sys.stats.merges == 1 && n == N);
   if (mode == "kidnap") CHECK(lost == 10 && sys.stats.relocalized == 1 && sys.stats.newMaps == 0);
-  // The spanning tree must reach the root from every keyframe.
-  for (auto* k : sys.atlas.active->kfs) {
-    int steps = 0;
-    const KeyFrame* q = k;
-    for (; q->parent && steps < 10000; q = q->parent, ++steps)
-      CHECK(q->parent->children.count(const_cast<KeyFrame*>(q)) && !q->parent->bad);
-    CHECK(q == sys.atlas.active->root);
-  }
-  for (auto* p : sys.atlas.active->mps)
-    for (auto& [k, i] : p->obs) CHECK(!k->bad && k->mps[size_t(i)] == p && k->map == sys.atlas.active);
+  checkMap(sys);
   std::printf(failures ? "%d checks failed\n" : "passed\n", failures);
   return failures != 0;
 }

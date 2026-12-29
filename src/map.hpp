@@ -104,6 +104,7 @@ struct Map {
   std::set<KeyFrame*, bool (*)(KeyFrame*, KeyFrame*)> kfs{kfLess};
   std::unordered_set<MapPoint*> mps;
   KeyFrame* root = nullptr;
+  bool saved = false;     // came from a file: never dropped, and its coordinates are kept when merging
   // Inertial state of the map ([C] Sec. V-B). Gravity is kept as a vector instead of turning the map.
   Vec3 gravity{0, 0, -kGravity};
   int imuStage = 0;       // 0 none, 1 initialised, 2 after the BA at 5 s, 3 mature (after 15 s)
