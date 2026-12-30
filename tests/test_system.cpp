@@ -1,6 +1,6 @@
 // Copyright 2026 Revisia contributors. SPDX-License-Identifier: Apache-2.0
 // End-to-end checks on rendered images: a camera turns a full circle inside a textured room.
-// Usage: revisia_system_tests loop|merge|kidnap|imu|dark, or with a saved map reload|localize|rejoin|absorb
+// Usage: revisia_system_tests loop|stereo|merge|kidnap|imu|dark, or with a saved map reload|localize|rejoin|absorb
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -160,7 +160,13 @@ int main(int argc, char** argv) {
   for (int i = 0; i < N; ++i) {
     gt.push_back(pose(i / 30.0).inverse());
     room.render(gt[i], gray[i], depth[i], rng);
+    if (mode == "stereo") {  // the image of a second camera to the right takes the place of the depth
+      cv::Mat right, unused;
+      room.render(SE3(Quat::Identity(), {-room.cam.baseline, 0, 0}) * gt[i], right, unused, rng);
+      depth[i] = right;
+    }
   }
+  room.cam.stereo = mode == "stereo";
   Config cfg;
   cfg.synchronous = true;
   cfg.trace = argc > 2 && !std::strcmp(argv[2], "trace");
@@ -250,7 +256,7 @@ int main(int argc, char** argv) {
   // with loop checks broken max was 12-147 cm.
   CHECK(std::sqrt(sum / std::max(1, n)) < 0.02);
   CHECK(err < 0.05);
-  if (mode == "loop") CHECK(sys.stats.loops >= 1 && n == N);
+  if (mode == "loop" || mode == "stereo") CHECK(sys.stats.loops >= 1 && n == N);
   if (imu) {
     const Map* m = sys.atlas.active;
     const KeyFrame* k = *m->kfs.rbegin();

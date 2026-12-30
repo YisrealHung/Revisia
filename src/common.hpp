@@ -56,7 +56,8 @@ struct Camera {
   double fx = 525, fy = 525, cx = 319.5, cy = 239.5;
   std::array<double, 5> dist{};  // k1 k2 p1 p2 k3
   int width = 640, height = 480;
-  double baseline = 0.08;  // [B] about 8 cm for Kinect and Xtion
+  double baseline = 0.08;  // [B] about 8 cm for Kinect and Xtion; with stereo the distance of the two lenses
+  bool stereo = false;     // the second image is that of the right camera instead of depth; both rectified
   double bf() const { return fx * baseline; }
   Vec3 ray(double u, double v) const { return Vec3((u - cx) / fx, (v - cy) / fy, 1.0); }
   // (u, v, virtual right u) [B] eq. 1 and 3
@@ -93,6 +94,12 @@ struct Config {
   int closeTracked = 100;      // [B] tau_t
   int closeCreatable = 70;     // [B] tau_c
   int initMinDepthPoints = 300;  // [own]
+  // Stereo
+  double stereoMinDepth = 0.3, stereoMaxDepth = 40;  // [own] metres
+  int stereoSearch = 4;               // [own] pixels at the scale level, around the matched corner
+  int stereoFinerLevels = 4;          // [own] the last refinement is done this many levels below that of the feature
+  float stereoMinGradient = 4;        // [own] mean squared slope along the row, grey levels per pixel
+  float stereoMinCorrelation = 0.9f;  // [own]
   // Tracking
   float motionRadius = 12;     // [own] pixels at level 0
   float localRadius = 4;       // [own]

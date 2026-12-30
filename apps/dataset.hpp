@@ -9,7 +9,7 @@
 #include <string>
 
 #include "common.hpp"
-struct Entry { double ts; std::string rgb, depth; };
+struct Entry { double ts; std::string rgb, second; };
 inline std::vector<std::pair<double, std::string>> readList(const std::string& p) {
   std::vector<std::pair<double, std::string>> v;
   std::ifstream f(p);
@@ -24,8 +24,9 @@ inline std::vector<std::pair<double, std::string>> readList(const std::string& p
   return v;
 }
 // Colour and depth images of a TUM-format folder paired by the nearest time, at most 20 ms apart.
-inline std::vector<Entry> readTum(const std::string& dir) {
-  const auto c = readList(dir + "/rgb.txt"), d = readList(dir + "/depth.txt");
+// Stereo: the right images are listed in right.txt.
+inline std::vector<Entry> readTum(const std::string& dir, bool stereo = false) {
+  const auto c = readList(dir + "/rgb.txt"), d = readList(dir + (stereo ? "/right.txt" : "/depth.txt"));
   std::vector<Entry> out;
   size_t j = 0;
   for (auto& [t, n] : c) {
@@ -47,11 +48,15 @@ inline bool readRig(const std::string& p, Rig& r) {
   s >> c.width >> c.height >> r.depthScale >> r.zMin >> r.zMax >> c.baseline;
   return bool(s);
 }
-inline bool readPair(const Entry& e, const Rig& r, cv::Mat& gray, cv::Mat& depth) {
+inline bool readPair(const Entry& e, const Rig& r, cv::Mat& gray, cv::Mat& second) {
   gray = cv::imread(e.rgb, cv::IMREAD_GRAYSCALE);
-  const cv::Mat d = cv::imread(e.depth, cv::IMREAD_UNCHANGED);
+  if (r.cam.stereo) {
+    second = cv::imread(e.second, cv::IMREAD_GRAYSCALE);
+    return !gray.empty() && gray.size() == second.size();
+  }
+  const cv::Mat d = cv::imread(e.second, cv::IMREAD_UNCHANGED);
   if (gray.empty() || d.empty()) return false;
-  d.convertTo(depth, CV_32F, r.depthScale);
-  depth.setTo(0, (depth < float(r.zMin)) | (depth > float(r.zMax)));
+  d.convertTo(second, CV_32F, r.depthScale);
+  second.setTo(0, (second < float(r.zMin)) | (second > float(r.zMax)));
   return true;
 }

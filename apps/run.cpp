@@ -1,6 +1,6 @@
 // Copyright 2026 Revisia contributors. SPDX-License-Identifier: Apache-2.0
 // revisia_run FOLDER RIG VOCAB OUT [--fast] [--sync] [--trace] [--no-loop] [--no-gba] [--split T] [--max N]
-//   [--load MAP] [--localize] [--save MAP]
+//   [--load MAP] [--localize] [--save MAP] [--stereo]
 // Frames are fed at camera speed unless --fast or --sync is given.
 #include <chrono>
 #include <cstdio>
@@ -21,6 +21,7 @@ int main(int argc, char** argv) {
   revisia::Config cfg;
   bool fast = false;
   double split = -1;
+  bool stereo = false;
   size_t maxN = SIZE_MAX;
   std::string loadPath, savePath, why;
   for (int i = 5; i < argc; ++i) {
@@ -28,6 +29,7 @@ int main(int argc, char** argv) {
     if (a == "--fast") fast = true;
     else if (a == "--sync") cfg.synchronous = fast = true;
     else if (a == "--trace") cfg.trace = true;
+    else if (a == "--stereo") stereo = true;
     else if (a == "--no-loop") cfg.loopClosing = false;
     else if (a == "--no-gba") cfg.globalBA = false;
     else if (a == "--kf-min-obs" && i + 1 < argc) cfg.kfRefMinObs = std::stoi(argv[++i]);
@@ -43,8 +45,14 @@ int main(int argc, char** argv) {
   Rig rig;
   revisia::Vocabulary voc;
   if (!readRig(argv[2], rig)) return std::fprintf(stderr, "cannot read %s\n", argv[2]), 1;
+  if (stereo) {
+    rig.cam.stereo = true;
+    cfg.stereoMinDepth = rig.zMin, cfg.stereoMaxDepth = rig.zMax;
+    for (double k : rig.cam.dist)
+      if (k != 0) return std::fprintf(stderr, "--stereo needs rectified images, so the distortion must be 0\n"), 1;
+  }
   if (!voc.load(argv[3])) return std::fprintf(stderr, "cannot read vocabulary %s\n", argv[3]), 1;
-  auto data = readTum(argv[1]);
+  auto data = readTum(argv[1], stereo);
   if (data.size() > maxN) data.resize(maxN);
   if (data.empty()) return std::fprintf(stderr, "no images in %s\n", argv[1]), 1;
   revisia::System sys(cfg, rig.cam, voc);

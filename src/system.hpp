@@ -13,6 +13,7 @@
 #include "matcher.hpp"
 #include "optimizer.hpp"
 #include "orb.hpp"
+#include "stereo.hpp"
 namespace revisia {
 struct TrackResult {
   bool ok = false;
@@ -52,7 +53,8 @@ class System {
   void enableImu(const ImuCalib& c);  // before the first frame
   // Samples in time order; all samples up to the time of a frame must arrive before that frame.
   void addImu(double ts, const Vec3& gyro, const Vec3& accel);
-  TrackResult track(const cv::Mat& gray, const cv::Mat& depthMeters, double ts);
+  // second: depth in metres (CV_32F), or the right image (CV_8U) if the camera is stereo.
+  TrackResult track(const cv::Mat& gray, const cv::Mat& second, double ts);
   void startNewMap();  // as after a long loss; the old map stays in the Atlas
   void finish();       // wait until all queued work is done and stop the threads
   const std::vector<FrameLog>& log() const { return log_; }
@@ -71,7 +73,7 @@ class System {
 
  private:
   enum class State { NoMap, Ok, Lost };
-  Frame makeFrame(const cv::Mat& gray, const cv::Mat& depth, double ts);
+  Frame makeFrame(const cv::Mat& gray, const cv::Mat& second, double ts);
   // tracking.cpp, all with the atlas locked
   bool initialize(Frame& f);
   bool trackMotion(Frame& f);
@@ -130,7 +132,7 @@ class System {
   Config cfg_;
   Camera cam_;
   const Vocabulary& voc_;
-  OrbExtractor orb_;
+  OrbExtractor orb_, orbRight_;
   State state_ = State::NoMap;
   Frame last_;
   std::deque<MapPoint> temporary_;  // localizeOnly: points of last_ from its depth, in no map (ref is null)

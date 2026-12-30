@@ -1,10 +1,12 @@
 // Copyright 2026 Revisia contributors. SPDX-License-Identifier: Apache-2.0
 // Checks with known answers. No framework: prints every failure and returns the count.
 #include <cstdio>
+#include <opencv2/imgproc.hpp>
 #include <random>
 
 #include "imu.hpp"
 #include "optimizer.hpp"
+#include "stereo.hpp"
 using namespace revisia;
 static int failures = 0;
 #define CHECK(c) do { if (!(c)) { ++failures; std::printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #c); } } while (0)
@@ -279,7 +281,46 @@ static void testInertial(bool fixScale) {
   CHECK(dv < 0.03);
 }
 
+// A textured wall at a known disparity; the right camera has another exposure.
+static void testStereo() {
+  Camera cam;
+  cam.stereo = true;
+  Config cfg;
+  cv::Mat wall(480, 900, CV_8U, cv::Scalar(120));
+  for (int i = 0; i < 2500; ++i)
+    cv::rectangle(wall, cv::Rect(int(uni(0, 880)), int(uni(0, 460)), int(uni(5, 40)), int(uni(5, 40))), cv::Scalar(uni(20, 200)), -1);
+  cv::GaussianBlur(wall, wall, {5, 5}, 1.2);
+  const auto view = [&](double shift, double gain, double offset) {
+    cv::Mat m;
+    cv::warpAffine(wall, m, cv::Matx23d(1, 0, -shift, 0, 1, 0), {640, 480}, cv::INTER_CUBIC);
+    m.convertTo(m, CV_8U, gain, offset);
+    return m;
+  };
+  OrbExtractor orb(cfg);
+  const auto features = [&](const cv::Mat& m) { OrbImage o; orb.extract(m, o.kps, o.desc, &o.pyramid); return o; };
+  const OrbImage left = features(view(100, 1, 0));
+  // warpAffine moves by whole 1/32 pixels.
+  for (double d : {3.0, 7.3125, 20.65625, 60.5}) {
+    const auto m = matchStereo(left, features(view(100 + d, 1.15, 8)), cam, cfg);
+    std::vector<double> e;
+    int wrong = 0;
+    for (float x : m)
+      if (x > 0) e.push_back(x - d), wrong += std::abs(x - d) > 1;
+    std::sort(e.begin(), e.end());
+    CHECK(e.size() > 400);
+    if (e.empty()) return;
+    std::printf("stereo at %.2f px: %zu matches, median error %.3f px, %d wrong\n", d, e.size(), e[e.size() / 2], wrong);
+    CHECK(std::abs(e[e.size() / 2]) < 0.06 && wrong < int(e.size()) / 50);
+  }
+  // Nearer than the shortest depth allowed: no match is better than a wrong one.
+  int n = 0;
+  for (float x : matchStereo(left, features(view(100 + cam.bf() / cfg.stereoMinDepth + 40, 1, 0)), cam, cfg)) n += x > 0;
+  CHECK(n < 20);
+  for (float x : matchStereo(left, OrbImage(), cam, cfg)) CHECK(x < 0);
+}
+
 int main() {
+  testStereo();
   testInertial(true);
   testInertial(false);
   testLie();

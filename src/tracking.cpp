@@ -1,6 +1,7 @@
 // Copyright 2026 Revisia contributors. SPDX-License-Identifier: Apache-2.0
 #include <algorithm>
 #include <chrono>
+#include <future>
 #include <opencv2/calib3d.hpp>
 
 #include "system.hpp"
@@ -10,19 +11,33 @@ double nowMs() {
   return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 }  // namespace
-Frame System::makeFrame(const cv::Mat& gray, const cv::Mat& depth, double ts) {
+Frame System::makeFrame(const cv::Mat& gray, const cv::Mat& second, double ts) {
   Frame f;
   f.ts = ts;
-  orb_.extract(gray, f.kps, f.desc);
+  std::vector<float> disparity;
+  if (cam_.stereo) {
+    OrbImage a, b;
+    auto right = std::async(std::launch::async, [&] { orbRight_.extract(second, b.kps, b.desc, &b.pyramid); });
+    orb_.extract(gray, a.kps, a.desc, &a.pyramid);
+    right.get();
+    disparity = matchStereo(a, b, cam_, cfg_);
+    f.kps = std::move(a.kps), f.desc = std::move(a.desc);
+  } else {
+    orb_.extract(gray, f.kps, f.desc);
+  }
   const size_t n = f.kps.size();
   f.uR.assign(n, -1);
   f.depth.assign(n, -1);
   f.mps.assign(n, nullptr);
   f.outlier.assign(n, 0);
   for (size_t i = 0; i < n; ++i) {
+    if (cam_.stereo) {
+      if (disparity[i] > 0) f.depth[i] = float(cam_.bf() / disparity[i]);
+      continue;
+    }
     const int x = cvRound(f.kps[i].pt.x), y = cvRound(f.kps[i].pt.y);
-    if (x < 0 || y < 0 || x >= depth.cols || y >= depth.rows) continue;
-    const float d = depth.at<float>(y, x);
+    if (x < 0 || y < 0 || x >= second.cols || y >= second.rows) continue;
+    const float d = second.at<float>(y, x);
     if (d > 0) f.depth[i] = d;
   }
   const auto& D = cam_.dist;
@@ -39,11 +54,11 @@ Frame System::makeFrame(const cv::Mat& gray, const cv::Mat& depth, double ts) {
   return f;
 }
 
-TrackResult System::track(const cv::Mat& gray, const cv::Mat& depth, double ts) {
+TrackResult System::track(const cv::Mat& gray, const cv::Mat& second, double ts) {
   now_ = ts;
   diag_ = FrameDiag();
   const double t0 = nowMs();
-  Frame f = makeFrame(gray, depth, ts);
+  Frame f = makeFrame(gray, second, ts);
   diag_.msExtract = nowMs() - t0;
   ++frameId_;
   KeyFrame* inserted = nullptr;

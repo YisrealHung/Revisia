@@ -10,7 +10,7 @@ add_compile_options(-Wall -Wextra -mpopcnt)
 find_package(Eigen3 CONFIG REQUIRED)
 find_package(OpenCV REQUIRED COMPONENTS core imgproc imgcodecs calib3d features2d)
 find_package(Threads REQUIRED)
-add_library(revisia src/orb.cpp src/vocabulary.cpp src/map.cpp src/matcher.cpp src/optimizer.cpp
+add_library(revisia src/orb.cpp src/stereo.cpp src/vocabulary.cpp src/map.cpp src/matcher.cpp src/optimizer.cpp
   src/imu.cpp src/inertial_ba.cpp src/inertial.cpp src/tracking.cpp src/mapping.cpp src/loop.cpp
   src/mapfile.cpp)
 target_include_directories(revisia PUBLIC src)
@@ -26,7 +26,7 @@ target_link_libraries(revisia_tests revisia)
 add_test(NAME revisia_tests COMMAND revisia_tests)
 add_executable(revisia_system_tests tests/test_system.cpp)
 target_link_libraries(revisia_system_tests revisia)
-foreach(m loop merge kidnap imu dark)
+foreach(m loop stereo merge kidnap imu dark)
   add_test(NAME system_${m} COMMAND revisia_system_tests ${m})
 endforeach()
 foreach(m reload localize rejoin absorb)  # with a saved map

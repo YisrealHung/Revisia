@@ -81,7 +81,8 @@ void OrbExtractor::level(const cv::Mat& img, int l, std::vector<cv::KeyPoint>& k
   }
 }
 
-void OrbExtractor::extract(const cv::Mat& gray, std::vector<cv::KeyPoint>& kps, std::vector<Desc>& desc) {
+void OrbExtractor::extract(const cv::Mat& gray, std::vector<cv::KeyPoint>& kps, std::vector<Desc>& desc,
+                           std::vector<cv::Mat>* pyramid) {
   std::vector<cv::Mat> pyr{gray};
   for (int l = 1; l < cfg_.levels; ++l) {
     cv::Mat m;
@@ -100,5 +101,6 @@ void OrbExtractor::extract(const cv::Mat& gray, std::vector<cv::KeyPoint>& kps, 
     kps.insert(kps.end(), k[l].begin(), k[l].end());
     desc.insert(desc.end(), d[l].begin(), d[l].end());
   }
+  if (pyramid) *pyramid = std::move(pyr);
 }
 }  // namespace revisia

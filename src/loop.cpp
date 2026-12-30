@@ -7,7 +7,7 @@
 #include "system.hpp"
 namespace revisia {
 System::System(const Config& cfg, const Camera& cam, const Vocabulary& voc)
-    : cfg_(cfg), cam_(cam), voc_(voc), orb_(cfg) {
+    : cfg_(cfg), cam_(cam), voc_(voc), orb_(cfg), orbRight_(cfg) {
   atlas.cfg = cfg;
   atlas.cam = cam;
   if (!cfg_.synchronous) {

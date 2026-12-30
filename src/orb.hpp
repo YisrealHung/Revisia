@@ -9,7 +9,8 @@ namespace revisia {
 class OrbExtractor {
  public:
   explicit OrbExtractor(const Config& c);
-  void extract(const cv::Mat& gray, std::vector<cv::KeyPoint>& kps, std::vector<Desc>& desc);
+  void extract(const cv::Mat& gray, std::vector<cv::KeyPoint>& kps, std::vector<Desc>& desc,
+               std::vector<cv::Mat>* pyramid = nullptr);
 
  private:
   void level(const cv::Mat& img, int l, std::vector<cv::KeyPoint>& kps, std::vector<Desc>& desc);
