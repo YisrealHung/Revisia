@@ -5,6 +5,7 @@
 #include <random>
 
 #include "imu.hpp"
+#include "matcher.hpp"
 #include "optimizer.hpp"
 #include "stereo.hpp"
 using namespace revisia;
@@ -27,39 +28,51 @@ static void testLie() {
 }
 
 // A camera on an arc in front of a cloud of points; every keypoint is noise-free or 0.5 px.
+// With `rig`, two more cameras look back and sideways, one of them with another focal length.
 struct Scene {
-  Camera cam;
+  Cameras cams{Camera()};
   Config cfg;
   std::vector<SE3> T;
   std::vector<Vec3> X;
   Atlas atlas;
   std::vector<KeyFrame*> kfs;
   std::vector<MapPoint*> mps;
-  Scene(int nk, int np, double px, double depthShare = 0.7) {
+  Scene(int nk, int np, double px, double depthShare = 0.7, bool rig = false) {
+    if (rig) {
+      cams.resize(3);
+      cams[1].fx = cams[1].fy = 377;
+      cams = makeRig(cams, {SE3(expQ({0.1, 0, 0}), {0.2, 0, 0}), SE3(expQ({0, 3.1, 0}), {-0.2, 0, 0}), SE3(expQ({0, 0, 0.2}) * expQ({0, 1.6, 0}), {0, 0.1, 0.1})});
+    }
     atlas.cfg = cfg;
-    atlas.cam = cam;
+    atlas.cams = cams;
     atlas.newMap();
-    for (int i = 0; i < np; ++i) X.push_back({uni(-2, 2), uni(-1.5, 1.5), uni(2, 5)});
+    for (int i = 0; i < np; ++i) {
+      const Vec3 p(uni(-2, 2), uni(-1.5, 1.5), uni(2, 5));
+      X.push_back(cams[size_t(i) % cams.size()].toRig(p));
+    }
     for (int k = 0; k < nk; ++k) T.push_back(SE3(expQ({0, 0.03 * k, 0}), {-0.1 * k, 0.01 * k, 0.02 * k}));
     std::vector<std::vector<std::pair<int, int>>> seen(X.size());
     for (int k = 0; k < nk; ++k) {
       FrameData f;
       f.Tcw = T[k];
+      for (size_t c = 0; c < cams.size(); ++c)
       for (int i = 0; i < np; ++i) {
-        const Vec3 pc = T[k] * X[i];
+        const Camera& cam = cams[c];
+        const Vec3 pc = cam.pose(T[k]) * X[i];
         const Vec3 uv = cam.project(pc);
         if (pc.z() < 0.3 || !cam.inImage(uv.x(), uv.y())) continue;
         const float u = float(uv.x() + gauss(px)), v = float(uv.y() + gauss(px));
         cv::KeyPoint kp(u, v, 31, 0, 1, 0);
         const bool d = uni(0, 1) < depthShare;
         f.kps.push_back(kp);
+        f.cam.push_back(uint8_t(c));
         f.uR.push_back(d ? float(uv.z() + gauss(px)) : -1.f);
         f.depth.push_back(d ? float(pc.z()) : -1.f);
         f.desc.push_back({uint64_t(i) * 0x9E3779B97F4A7C15ull, uint64_t(i) * 77777777777ull, ~uint64_t(i), uint64_t(i) << 40});
         seen[i].push_back({k, int(f.kps.size()) - 1});
       }
       f.mps.assign(f.kps.size(), nullptr);
-      f.buildGrid(cam);
+      f.buildGrid(cams);
       kfs.push_back(atlas.createKeyFrame(f, k));
       if (k) atlas.setParent(kfs[k], kfs[k - 1]);
     }
@@ -74,13 +87,13 @@ struct Scene {
   }
 };
 
-static void testPose() {
-  Scene s(3, 400, 0.5);
+static void testPose(bool rig) {
+  Scene s(3, 400, 0.5, 0.7, rig);
   FrameData f = *s.kfs[2];
   for (size_t i = 0; i < f.kps.size(); i += 5) f.kps[i].pt.x += 60;  // 20 % wrong matches
   SE3 T = s.T[2].plus(noise(0.03, 0.05));
   std::vector<char> out;
-  const int n = optimizePose(f, T, out, s.cam, s.cfg);
+  const int n = optimizePose(f, T, out, s.cams, s.cfg);
   CHECK(dist(T, s.T[2]) < 0.005);
   CHECK(angle(T, s.T[2]) < 0.002);
   CHECK(n > 0.7 * double(f.kps.size()));
@@ -90,19 +103,19 @@ static void testPose() {
   CHECK(total > 20 && wrong == 0);
 }
 
-static void testBA() {
-  Scene s(8, 300, 0.0);
+static void testBA(bool rig) {
+  Scene s(8, 300, 0.0, 0.7, rig);
   for (size_t k = 2; k < s.kfs.size(); ++k) s.kfs[k]->Tcw = s.T[k].plus(noise(0.01, 0.03));
   for (auto* p : s.mps) p->pos += Vec3(gauss(.03), gauss(.03), gauss(.05));
   BAProblem p;
   p.build({s.kfs.begin() + 1, s.kfs.end()}, {s.kfs[0]}, s.cfg, nullptr);
-  const auto r = solveBA(p, s.cam, 30, true, nullptr);
+  const auto r = solveBA(p, s.cams, 30, true, nullptr);
   CHECK(r.after < 1e-3 * r.before);
   double worst = 0;
   for (size_t i = 0; i < p.kfs.size(); ++i) worst = std::max(worst, dist(p.T[i], s.T[size_t(p.kfs[i]->frameId)]));
   CHECK(worst < 1e-3);
   std::atomic<bool> stop{true};
-  CHECK(solveBA(p, s.cam, 5, true, &stop).aborted);
+  CHECK(solveBA(p, s.cams, 5, true, &stop).aborted);
 }
 
 static void testPoseGraph() {  // a square walked with drift, closed by one edge
@@ -146,8 +159,8 @@ static void testAlign() {
   CHECK(!alignRigid({{0, 0, 1}, {0, 0, 2}, {0, 0, 3}}, b, E));
 }
 
-static void testBidirectional() {
-  Scene s(4, 300, 0.3);
+static void testBidirectional(bool rig) {
+  Scene s(4, 300, 0.3, 0.7, rig);
   const SE3 G(expQ({0, 0.4, 0}), {2, 0, 1});  // Ka's world differs from the matched world
   std::vector<BiObs> o;
   for (int k : {2, 3})
@@ -155,19 +168,54 @@ static void testBidirectional() {
       const auto* p = s.kfs[k]->mps[i];
       if (!p) continue;
       const auto& kp = s.kfs[k]->kps[i];
-      if (k == 3) o.push_back({p->pos, SE3(), kp.pt.x, kp.pt.y, s.kfs[k]->uR[i], 1, false, false});
-      else o.push_back({s.T[3] * p->pos, s.T[2], kp.pt.x, kp.pt.y, s.kfs[k]->uR[i], 1, true, false});
+      if (k == 3) o.push_back({p->pos, SE3(), s.kfs[k]->cam[i], kp.pt.x, kp.pt.y, s.kfs[k]->uR[i], 1, false, false});
+      else o.push_back({s.T[3] * p->pos, s.T[2], s.kfs[k]->cam[i], kp.pt.x, kp.pt.y, s.kfs[k]->uR[i], 1, true, false});
     }
   auto rev = o;
   rev.erase(std::remove_if(rev.begin(), rev.end(), [](auto& x) { return !x.reverse; }), rev.end());
   SE3 T = s.T[3].plus(noise(0.03, 0.05));
-  CHECK(optimizeBidirectional(T, o, s.cam) > 100);
+  CHECK(optimizeBidirectional(T, o, s.cams) > 100);
   CHECK(dist(T, s.T[3]) < 0.01);
   T = s.T[3].plus(noise(0.03, 0.05));
   rev.push_back(o.back());  // the reverse term alone must also converge: its Jacobian is separate
   for (int i = 0; i < 6; ++i) rev.push_back(o[o.size() - 2 - size_t(i)]);
-  optimizeBidirectional(T, rev, s.cam);
+  optimizeBidirectional(T, rev, s.cams);
   CHECK(dist(T, s.T[3]) < 0.01);
+}
+
+// Where a point is seen by several cameras or by one, and that the numbers of a rig agree with each other.
+static void testRig() {
+  Scene s(2, 600, 0.0, 1.0, true);
+  const KeyFrame& k = *s.kfs[1];
+  const Vec3 X(0.3, -0.2, 0.1);
+  for (auto& c : s.cams) {
+    CHECK((c.toRig(c.fromRig(X)) - X).norm() < 1e-12);
+    CHECK((c.center(k.Tcw) - c.pose(k.Tcw).center()).norm() < 1e-12);
+    const Vec3 p = c.toRig({0.4, -0.3, 2});
+    const Mat3 J = c.rigJacobian(p);
+    for (int i = 0; i < 3; ++i) {
+      Vec3 d = Vec3::Zero();
+      d[i] = 1e-5;
+      CHECK((J.col(i) - (c.project(c.fromRig(p + d)) - c.project(c.fromRig(p - d))) / 2e-5).norm() < 1e-4);
+    }
+  }
+  std::array<int, 3> per{};
+  for (size_t i = 0; i < k.kps.size(); ++i) {
+    ++per[k.cam[i]];
+    if (k.mps[i]) CHECK((k.Tcw.inverse() * k.unproject(s.cams, int(i)) - k.mps[i]->pos).norm() < 1e-4);
+  }
+  CHECK(per[0] > 100 && per[1] > 100 && per[2] > 100);
+  // Every point is found again at its own keypoint, in whichever camera it lies.
+  FrameData f = k;
+  std::fill(f.mps.begin(), f.mps.end(), nullptr);
+  const auto m = searchProjected(f, f.Tcw, s.mps, s.cams, s.cfg, ProjSearch());
+  int right = 0;
+  for (size_t i = 0; i < m.size(); ++i) {
+    const auto it = s.mps[i]->obs.find(s.kfs[1]);
+    right += m[i] >= 0 && it != s.mps[i]->obs.end() && f.desc[size_t(m[i])] == k.desc[size_t(it->second)];
+  }
+  std::printf("rig: %d of %zu points found again\n", right, s.mps.size());
+  CHECK(right > 0.95 * double(s.mps.size()));
 }
 
 static void testVocabulary() {
@@ -282,10 +330,11 @@ static void testInertial(bool fixScale) {
 }
 
 // A textured wall at a known disparity; the right camera has another exposure.
-static void testStereo() {
+static void testStereo(bool byRow) {
   Camera cam;
   cam.stereo = true;
   Config cfg;
+  cfg.stereoByRow = byRow;
   cv::Mat wall(480, 900, CV_8U, cv::Scalar(120));
   for (int i = 0; i < 2500; ++i)
     cv::rectangle(wall, cv::Rect(int(uni(0, 880)), int(uni(0, 460)), int(uni(5, 40)), int(uni(5, 40))), cv::Scalar(uni(20, 200)), -1);
@@ -309,26 +358,27 @@ static void testStereo() {
     std::sort(e.begin(), e.end());
     CHECK(e.size() > 400);
     if (e.empty()) return;
-    std::printf("stereo at %.2f px: %zu matches, median error %.3f px, %d wrong\n", d, e.size(), e[e.size() / 2], wrong);
+    std::printf("stereo (%s) at %.2f px: %zu matches, median error %.3f px, %d wrong\n", byRow ? "row" : "features", d, e.size(), e[e.size() / 2], wrong);
     CHECK(std::abs(e[e.size() / 2]) < 0.06 && wrong < int(e.size()) / 50);
   }
   // Nearer than the shortest depth allowed: no match is better than a wrong one.
   int n = 0;
-  for (float x : matchStereo(left, features(view(100 + cam.bf() / cfg.stereoMinDepth + 40, 1, 0)), cam, cfg)) n += x > 0;
+  for (float x : matchStereo(left, features(view(100 + cam.bf() / cam.zMin + 40, 1, 0)), cam, cfg)) n += x > 0;
+  std::printf("stereo (%s) nearer than allowed: %d matches\n", byRow ? "row" : "features", n);
   CHECK(n < 20);
   for (float x : matchStereo(left, OrbImage(), cam, cfg)) CHECK(x < 0);
 }
 
 int main() {
-  testStereo();
+  testStereo(false);
+  testStereo(true);
   testInertial(true);
   testInertial(false);
   testLie();
-  testPose();
-  testBA();
+  for (bool rig : {false, true}) testPose(rig), testBA(rig), testBidirectional(rig);
+  testRig();
   testPoseGraph();
   testAlign();
-  testBidirectional();
   testVocabulary();
   testMapEditing();
   std::printf(failures ? "%d checks failed\n" : "all tests passed\n", failures);

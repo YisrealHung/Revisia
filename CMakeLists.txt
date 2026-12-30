@@ -26,9 +26,9 @@ target_link_libraries(revisia_tests revisia)
 add_test(NAME revisia_tests COMMAND revisia_tests)
 add_executable(revisia_system_tests tests/test_system.cpp)
 target_link_libraries(revisia_system_tests revisia)
-foreach(m loop stereo merge kidnap imu dark)
+foreach(m loop stereo merge kidnap imu dark rig swap repeat)
   add_test(NAME system_${m} COMMAND revisia_system_tests ${m})
 endforeach()
-foreach(m reload localize rejoin absorb)  # with a saved map
+foreach(m reload localize rejoin absorb rigmap)  # with a saved map
   add_test(NAME saved_${m} COMMAND revisia_system_tests ${m})
 endforeach()

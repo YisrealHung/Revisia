@@ -51,7 +51,7 @@ bool System::predictPose(Frame& f, SE3& T) {
 // Visual pose without an initialised IMU; otherwise the two-frame problem. When the map changed since
 // the last frame, the frame is tied to the last keyframe instead, as in the scheme [C] adopts.
 int System::optimizeFrame(Frame& f) {
-  if (!imuReady()) return optimizePose(f, f.Tcw, f.outlier, cam_, cfg_);
+  if (!imuReady()) return optimizePose(f, f.Tcw, f.outlier, cams_, cfg_);
   const SE3 start = f.Tcw;
   const long epoch = mapEpoch_;
   int n = -1;
@@ -59,19 +59,19 @@ int System::optimizeFrame(Frame& f) {
     SE3 T1 = last_.Tcw;
     BodyState s1 = last_.body, s2 = f.body;
     if (!f.hasBody) s2 = s1;
-    n = optimizeInertialPose(f, f.Tcw, s2, T1, s1, sinceFrame_, prior_, atlas.active->gravity, imu_, f.outlier, cam_, cfg_);
+    n = optimizeInertialPose(f, f.Tcw, s2, T1, s1, sinceFrame_, prior_, atlas.active->gravity, imu_, f.outlier, cams_, cfg_);
     f.body = s2;
   } else if (lastKf_->hasBody && !lastKf_->bad && lastKf_->map == atlas.active && sinceKf_ && sinceKf_->dt > 0) {
     SE3 T1 = lastKf_->Tcw;
     BodyState s1 = lastKf_->body, s2 = f.hasBody ? f.body : s1;
     prior_.valid = false;
-    n = optimizeInertialPose(f, f.Tcw, s2, T1, s1, *sinceKf_, prior_, atlas.active->gravity, imu_, f.outlier, cam_, cfg_);
+    n = optimizeInertialPose(f, f.Tcw, s2, T1, s1, *sinceKf_, prior_, atlas.active->gravity, imu_, f.outlier, cams_, cfg_);
     f.body = s2;
   }
   if (n < 0 || !f.Tcw.t.allFinite() || !f.body.v.allFinite()) {
     f.Tcw = start;
     f.hasBody = prior_.valid = false;
-    return optimizePose(f, f.Tcw, f.outlier, cam_, cfg_);
+    return optimizePose(f, f.Tcw, f.outlier, cams_, cfg_);
   }
   f.hasBody = true;
   priorEpoch_ = epoch;
@@ -89,12 +89,12 @@ bool System::recoverWithImu(Frame& f) {
   for (auto* k : atlas.active->kfs)
     for (auto* p : k->mps)
       if (p && !p->bad && have.insert(p).second) pts.push_back(p);
-  const auto m = searchProjected(f, f.Tcw, pts, cam_, cfg_, {4 * cfg_.motionRadius, cfg_.hammingGuided, cfg_.ratioGuided, true});
+  const auto m = searchProjected(f, f.Tcw, pts, cams_, cfg_, {4 * cfg_.motionRadius, cfg_.hammingGuided, cfg_.ratioGuided, true});
   int n = 0;
   for (size_t i = 0; i < m.size(); ++i)
     if (m[i] >= 0) f.mps[m[i]] = pts[i], ++n;
   if (n < cfg_.minInertialInliers) return false;
-  if (optimizePose(f, f.Tcw, f.outlier, cam_, cfg_) < cfg_.minInertialInliers) return false;
+  if (optimizePose(f, f.Tcw, f.outlier, cams_, cfg_) < cfg_.minInertialInliers) return false;
   dropOutliers(f);
   prior_.valid = false;
   f.hasBody = false;
@@ -235,12 +235,12 @@ bool System::inertialBA(const std::vector<KeyFrame*>& chain, bool wholeMap, int 
       q.edges.push_back({it->second, int(i), &pres.back()});
     }
   }
-  auto r = solveInertialBA(p, q, cam_, iterations / 2, true, stop);
+  auto r = solveInertialBA(p, q, cams_, iterations / 2, true, stop);
   if (r.aborted && wholeMap) return false;
-  markOutliers(p, cam_);
+  markOutliers(p, cams_);
   if (!r.aborted) {
-    r = solveInertialBA(p, q, cam_, iterations, false, stop);
-    markOutliers(p, cam_);
+    r = solveInertialBA(p, q, cams_, iterations, false, stop);
+    markOutliers(p, cams_);
   }
   if (wholeMap && r.aborted) return false;
   // The full BA after a loop runs in its own thread and must not meet local mapping halfway.

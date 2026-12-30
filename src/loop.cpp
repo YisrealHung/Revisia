@@ -6,10 +6,14 @@
 
 #include "system.hpp"
 namespace revisia {
-System::System(const Config& cfg, const Camera& cam, const Vocabulary& voc)
-    : cfg_(cfg), cam_(cam), voc_(voc), orb_(cfg), orbRight_(cfg) {
+System::System(const Config& cfg, const Cameras& cams, const Vocabulary& voc) : cfg_(cfg), cams_(cams), voc_(voc) {
+  // Every camera has a thread of its own. OpenCV's would only compete with them, most of all while they wait
+  // for work. With two there is still room for both.
+  if (cams_.size() > 2) cv::setNumThreads(1);
+  if (!cams_.empty()) cfg_.features = std::min(cfg.features, cfg.featuresTotal / int(cams_.size()));
+  for (size_t c = 0; c < cams_.size(); ++c) orb_.emplace_back(cfg_), orbRight_.emplace_back(cfg_);
   atlas.cfg = cfg;
-  atlas.cam = cam;
+  atlas.cams = cams;
   if (!cfg_.synchronous) {
     mapThread_ = std::thread([this] { mappingLoop(); });
     loopThread_ = std::thread([this] { loopLoop(); });
@@ -82,7 +86,7 @@ void System::recognize(KeyFrame* ka) {
     if (pending_.km) {  // step 5: go on verifying with each new keyframe, without a new query
       SE3 T = ka->Tcw * pending_.G;
       if (!pending_.km->bad && pending_.km->map->kfs.size() &&
-          refineInWindow(ka, pending_, T, cfg_.placeRadius1) >= cfg_.placeVerifyMatches) {
+          refineInWindow(lk, ka, pending_, T, cfg_.placeRadius1) >= cfg_.placeVerifyMatches) {
         pending_.G = ka->Tcw.inverse() * T;
         ++pending_.verified;
       } else if (++pending_.fails >= cfg_.placeVerifyMaxFails || pending_.km->bad) {
@@ -95,19 +99,25 @@ void System::recognize(KeyFrame* ka) {
         skip.insert(o);
         for (auto& [q, w2] : o->covis) skip.insert(q);  // [own] also neighbours of neighbours
       }
-      int tried = 0;
+      int tried = 0, rejected = 0;
       for (auto& [s, km] : atlas.db.query(ka->bow)) {
         if (skip.count(km)) continue;
         if (++tried > cfg_.placeCandidates) break;
         for (auto& [o, w] : km->covis) skip.insert(o);  // one candidate per place
         lk.unlock();  // let tracking in between candidates
         std::this_thread::yield();
-        lk.lock();
+        lk.lock(), lk.give(__LINE__);
         if (ka->bad || km->bad) continue;
         ++stats.candidates;
-        if (!alignCandidate(ka, km, c)) continue;
+        const bool aligned = alignCandidate(lk, ka, km, c);
+        if (c.implausible || (aligned && !plausible(ka, c))) {  // look further: the right place may be next
+          if (++stats.implausible, ++rejected <= 2 * cfg_.placeCandidates) --tried;
+          continue;
+        }
+        if (!aligned) continue;
         c.verified = 1;
         for (auto* k : ka->bestCovis(5)) {
+          lk.give(__LINE__);
           if (c.verified >= cfg_.placeVerifyKeyFrames) break;
           c.verified += countInWindow(k, c, k->Tcw * c.G) >= cfg_.placeVerifyMatches;
         }
@@ -125,6 +135,11 @@ void System::recognize(KeyFrame* ka) {
         pending_ = Candidate();
       }
     }
+    if (pending_.km && !plausible(ka, pending_)) {
+      ++stats.implausible;
+      --pending_.km->hold;
+      pending_ = Candidate();
+    }
     if (pending_.km && pending_.verified >= cfg_.placeVerifyKeyFrames) {
       c = pending_;
       pending_ = Candidate();
@@ -140,8 +155,22 @@ void System::recognize(KeyFrame* ka) {
   if (!ka->bad) atlas.db.add(ka);
 }
 
+// Whether the odometry between the two keyframes can be as wrong as the candidate says. Nothing is known
+// across a loss of tracking or between maps, so there any place is possible.
+bool System::plausible(const KeyFrame* ka, const Candidate& c, double slack) const {
+  const KeyFrame* km = c.km;
+  if (ka->map != km->map || ka->odometry != km->odometry) return true;
+  const SE3 T = ka->Tcw * c.G;
+  const double way = std::abs(ka->travelled - km->travelled), turn = std::abs(ka->turned - km->turned);
+  const double moved = (T.center() - ka->Tcw.center()).norm(), turned = logQ(T.q * ka->Tcw.q.conjugate()).norm() * 57.2958;
+  const bool ok = moved <= slack * (cfg_.loopDriftBase + cfg_.loopDrift * way) &&
+                  turned <= slack * (cfg_.loopTurnBase + cfg_.loopTurn * turn + cfg_.loopTurnWay * way);
+  if (cfg_.trace) std::fprintf(stderr, "place %.2f -> %.2f would move %.2f m %.1f deg after %.1f m %.0f deg: %s\n", ka->ts, km->ts, moved, turned, way, turn, ok ? "possible" : "rejected");
+  return ok;
+}
+
 // Steps 2 to 4 of [C] Sec. VI-A. T_am maps points of the matched world into Ka's camera.
-bool System::alignCandidate(KeyFrame* ka, KeyFrame* km, Candidate& c) {
+bool System::alignCandidate(Atlas::Lock& lk, KeyFrame* ka, KeyFrame* km, Candidate& c) {
   c = Candidate();
   c.km = km;
   c.window = km->bestCovis(size_t(cfg_.placeWindow));
@@ -153,11 +182,13 @@ bool System::alignCandidate(KeyFrame* ka, KeyFrame* km, Candidate& c) {
   std::vector<int> used(ka->kps.size(), 0);
   std::vector<std::pair<int, MapPoint*>> m;
   const auto has = [](const KeyFrame* f) { return [f](int i) { return f->mps[i] && !f->mps[i]->bad; }; };
-  for (auto* k : c.window)
+  for (auto* k : c.window) {
+    lk.give(__LINE__);
     for (auto& [i, j] : searchByBow(*ka, *k, has(ka), has(k), cfg_.hammingStrict, cfg_.ratioBow)) {
       if (used[i]++ || ka->mps[i] == k->mps[j]) continue;
       m.push_back({i, k->mps[j]});
     }
+  }
   const auto trace = [&](const char* stage, int n) {
     if (cfg_.trace)
       std::fprintf(stderr, "place %.2f -> %.2f map %d/%d %s %d (bow %zu)\n", ka->ts, km->ts, ka->map->id, km->map->id,
@@ -166,14 +197,19 @@ bool System::alignCandidate(KeyFrame* ka, KeyFrame* km, Candidate& c) {
   };
   if (int(m.size()) < cfg_.placeBowMatches) return trace("bow", int(m.size()));
   std::vector<Vec3> A, X;
-  for (auto& [i, p] : m) A.push_back(ka->Tcw * ka->mps[i]->pos), X.push_back(p->pos);
+  for (auto& [i, p] : m) {
+    const MapPoint* own = ka->mps[i];  // may be gone since
+    A.push_back(own ? ka->Tcw * own->pos : Vec3::Constant(1e6)), X.push_back(p->pos);
+  }
+  lk.unlock();  // from here on copies, and what a keyframe never changes
   const auto inliers = [&](const SE3& T, std::vector<int>* id) {
     int n = 0;
     for (size_t q = 0; q < m.size(); ++q) {
-      const Vec3 pc = T * X[q];
+      const Camera& cam = cams_[ka->cam[m[q].first]];
+      const Vec3 pc = cam.fromRig(T * X[q]);
       if (pc.z() < 0.05) continue;
       const auto& kp = ka->kps[m[q].first];
-      const Vec3 uv = cam_.project(pc);
+      const Vec3 uv = cam.project(pc);
       const double e = std::pow(uv.x() - kp.pt.x, 2) + std::pow(uv.y() - kp.pt.y, 2);
       if (e > 4 * kChi2 * std::pow(cfg_.scale, 2.0 * kp.octave)) continue;  // [own] 2x looser: 3 noisy points
       ++n;
@@ -192,6 +228,8 @@ bool System::alignCandidate(KeyFrame* ka, KeyFrame* km, Candidate& c) {
     const int n = inliers(T, nullptr);
     if (n > bn) bn = n, best = T;
   }
+  lk.lock(), lk.give(__LINE__);
+  if (ka->bad || km->bad) return false;
   if (bn < cfg_.placeRansacInliers) return trace("ransac", bn);
   std::vector<int> id;
   inliers(best, &id);
@@ -199,23 +237,28 @@ bool System::alignCandidate(KeyFrame* ka, KeyFrame* km, Candidate& c) {
   for (int q : id) a2.push_back(A[q]), x2.push_back(X[q]);
   SE3 T;
   if (!alignRigid(x2, a2, T) || inliers(T, nullptr) < bn) T = best;
-  int n = refineInWindow(ka, c, T, cfg_.placeRadius1);
+  c.G = ka->Tcw.inverse() * T;
+  if (!plausible(ka, c, 2)) {  // [own] far off already: not worth the search
+    c.implausible = true;
+    return false;
+  }
+  int n = refineInWindow(lk, ka, c, T, cfg_.placeRadius1);
   if (n < cfg_.placeGuidedInliers) return trace("guided1", n);
-  n = refineInWindow(ka, c, T, cfg_.placeRadius2);
+  n = refineInWindow(lk, ka, c, T, cfg_.placeRadius2);
   if (n < cfg_.placeGuidedInliers) return trace("guided2", n);
   trace("aligned", n);
   c.G = ka->Tcw.inverse() * T;
   return true;
 }
 
-int System::refineInWindow(KeyFrame* ka, const Candidate& c, SE3& T, float radius) {
+int System::refineInWindow(Atlas::Lock& lk, KeyFrame* ka, const Candidate& c, SE3& T, float radius) {
   std::vector<BiObs> obs;
   const auto info = [&](const cv::KeyPoint& k) { return std::pow(cfg_.scale, -2.0 * k.octave); };
   const ProjSearch s{radius, cfg_.hammingGuided, cfg_.ratioGuided, false};
-  const auto m = searchProjected(*ka, T, c.pts, cam_, cfg_, s);
+  const auto m = searchProjected(*ka, T, c.pts, cams_, cfg_, s);
   for (size_t i = 0; i < m.size(); ++i)
     if (m[i] >= 0 && !c.pts[i]->bad)
-      obs.push_back({c.pts[i]->pos, SE3(), ka->kps[m[i]].pt.x, ka->kps[m[i]].pt.y, ka->uR[m[i]],
+      obs.push_back({c.pts[i]->pos, SE3(), ka->cam[m[i]], ka->kps[m[i]].pt.x, ka->kps[m[i]].pt.y, ka->uR[m[i]],
                      info(ka->kps[m[i]]), false, false});
   // Reverse: Ka's points into every window keyframe. searchProjected works in Ka's world, so the
   // window pose is expressed there: Tw * T^-1 * Ta.
@@ -223,18 +266,22 @@ int System::refineInWindow(KeyFrame* ka, const Candidate& c, SE3& T, float radiu
   for (auto* p : ka->mps)
     if (p && !p->bad) own.push_back(p);
   for (auto* w : c.window) {
+    lk.give(__LINE__);
     if (w->bad) continue;
-    const auto r = searchProjected(*w, w->Tcw * T.inverse() * ka->Tcw, own, cam_, cfg_, s);
+    const auto r = searchProjected(*w, w->Tcw * T.inverse() * ka->Tcw, own, cams_, cfg_, s);
     for (size_t i = 0; i < r.size(); ++i)
-      if (r[i] >= 0)
-        obs.push_back({ka->Tcw * own[i]->pos, w->Tcw, w->kps[r[i]].pt.x, w->kps[r[i]].pt.y, w->uR[r[i]],
+      if (r[i] >= 0 && !own[i]->bad)
+        obs.push_back({ka->Tcw * own[i]->pos, w->Tcw, w->cam[r[i]], w->kps[r[i]].pt.x, w->kps[r[i]].pt.y, w->uR[r[i]],
                        info(w->kps[r[i]]), true, false});
   }
-  return optimizeBidirectional(T, obs, cam_);
+  lk.unlock();
+  const int n = optimizeBidirectional(T, obs, cams_);
+  lk.lock(), lk.give(__LINE__);
+  return n;
 }
 
 int System::countInWindow(KeyFrame* k, const Candidate& c, const SE3& T) {
-  const auto m = searchProjected(*k, T, c.pts, cam_, cfg_, {cfg_.placeRadius2, cfg_.hammingGuided, cfg_.ratioGuided, false});
+  const auto m = searchProjected(*k, T, c.pts, cams_, cfg_, {cfg_.placeRadius2, cfg_.hammingGuided, cfg_.ratioGuided, false});
   return int(std::count_if(m.begin(), m.end(), [](int i) { return i >= 0; }));
 }
 
@@ -424,10 +471,10 @@ void System::mergeMaps(KeyFrame* ka, Candidate& c) {  // [C] Sec. VI-B
     event(s);
     ++stats.merges;
   }
-  solveBA(ba, cam_, 5, true, nullptr);
-  markOutliers(ba, cam_);
-  solveBA(ba, cam_, 10, false, nullptr);
-  markOutliers(ba, cam_);
+  solveBA(ba, cams_, 5, true, nullptr);
+  markOutliers(ba, cams_);
+  solveBA(ba, cams_, 10, false, nullptr);
+  markOutliers(ba, cams_);
   std::unordered_set<KeyFrame*> fixed(wa.begin(), wa.end());
   fixed.insert(wm.begin(), wm.end());
   {
@@ -468,10 +515,10 @@ void System::runGlobalBA(Map* m) {
     if (opt.empty()) return;
     p.build(opt, {m->root}, cfg_, nullptr);
   }
-  BAReport r = solveBA(p, cam_, 5, true, &stopGlobal_);
+  BAReport r = solveBA(p, cams_, 5, true, &stopGlobal_);
   if (!r.aborted) {
-    markOutliers(p, cam_);
-    r = solveBA(p, cam_, 10, false, &stopGlobal_);
+    markOutliers(p, cams_);
+    r = solveBA(p, cams_, 10, false, &stopGlobal_);
   }
   if (r.aborted || stopGlobal_) return;
   std::lock_guard<std::mutex> mm(atlas.mappingMutex);

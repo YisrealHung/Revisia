@@ -54,7 +54,7 @@ Mat1530 inertialJacobian(const Preintegrated& p, const Eigen::Matrix<double, 9, 
 }
 }  // namespace
 
-BAReport solveInertialBA(BAProblem& p, InertialProblem& q, const Camera& cam, int iterations, bool robust,
+BAReport solveInertialBA(BAProblem& p, InertialProblem& q, const Cameras& cams, int iterations, bool robust,
                          const std::atomic<bool>* stop) {
   // Unknowns: 6 per free pose, then 9 per free body state. The points are eliminated by solveBA's
   // hook, which hands over the reduced system to be completed with the inertial terms.
@@ -106,7 +106,7 @@ BAReport solveInertialBA(BAProblem& p, InertialProblem& q, const Camera& cam, in
     }
   };
   x.accept = [&] { q.states = trial; };
-  return solveBA(p, cam, iterations, robust, stop, &x);
+  return solveBA(p, cams, iterations, robust, stop, &x);
 }
 
 void predict(const Preintegrated& pre, const Vec3& g, const ImuCalib& c, const SE3& Tcw1, const BodyState& s1,
@@ -121,7 +121,7 @@ void predict(const Preintegrated& pre, const Vec3& g, const ImuCalib& c, const S
 
 int optimizeInertialPose(const FrameData& f, SE3& T2, BodyState& s2, SE3& T1, BodyState& s1, const Preintegrated& pre,
                          StatePrior& prior, const Vec3& g, const ImuCalib& calib, std::vector<char>& outlier,
-                         const Camera& cam, const Config& cfg) {
+                         const Cameras& cams, const Config& cfg) {
   using Mat30 = Eigen::Matrix<double, 30, 30>;
   outlier.assign(f.kps.size(), 0);
   std::vector<int> id;
@@ -132,7 +132,8 @@ int optimizeInertialPose(const FrameData& f, SE3& T2, BodyState& s2, SE3& T1, Bo
     double c = 0;
     for (int i : id) {
       if (outlier[i]) continue;
-      const Vec3 pc = T * f.mps[i]->pos;
+      const Camera& cam = cams[f.cam[i]];
+      const Vec3 pr = T * f.mps[i]->pos, pc = cam.fromRig(pr);
       if (pc.z() < 0.02) { c += 100; continue; }
       Vec3 r = Vec3(f.kps[i].pt.x, f.kps[i].pt.y, f.uR[i]) - cam.project(pc);
       if (f.uR[i] < 0) r.z() = 0;
@@ -141,10 +142,10 @@ int optimizeInertialPose(const FrameData& f, SE3& T2, BodyState& s2, SE3& T1, Bo
       const double wt = robust && x > lim ? std::sqrt(lim / x) : 1;
       c += robust && x > lim ? 2 * std::sqrt(lim * x) - lim : x;
       if (!H) continue;
-      Mat3 jp = cam.projectJacobian(pc);
+      Mat3 jp = cam.rigJacobian(pr);
       if (f.uR[i] < 0) jp.row(2).setZero();
       Eigen::Matrix<double, 3, 6> J;
-      J << -jp * skew(pc), jp;
+      J << -jp * skew(pr), jp;
       *H += wt * info * J.transpose() * J;
       *b += wt * info * J.transpose() * r;
     }
@@ -212,7 +213,8 @@ int optimizeInertialPose(const FrameData& f, SE3& T2, BodyState& s2, SE3& T1, Bo
     }
     inliers = 0;
     for (int i : id) {
-      const Vec3 pc = T2 * f.mps[i]->pos;
+      const Camera& cam = cams[f.cam[i]];
+      const Vec3 pc = cam.fromRig(T2 * f.mps[i]->pos);
       Vec3 r = Vec3(f.kps[i].pt.x, f.kps[i].pt.y, f.uR[i]) - cam.project(pc);
       if (f.uR[i] < 0) r.z() = 0;
       outlier[i] = pc.z() < 0.02 || std::pow(cfg.scale, -2.0 * f.kps[i].octave) * r.squaredNorm() > (f.uR[i] < 0 ? kChi2 : kChi3);

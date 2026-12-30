@@ -11,9 +11,9 @@ struct ProjSearch {
   bool onlyFree = true;   // skip keypoints that already have a map point
 };
 // Guided search: project points with T and find the best keypoint near each ([A] Sec. V-D, the
-// five checks). Returns the keypoint index per point or -1; a keypoint is used at most once.
+// five checks), in every camera. Returns the keypoint index per point or -1; a keypoint is used at most once.
 std::vector<int> searchProjected(const FrameData& f, const SE3& T, const std::vector<MapPoint*>& pts,
-                                 const Camera& cam, const Config& cfg, const ProjSearch& s,
+                                 const Cameras& cams, const Config& cfg, const ProjSearch& s,
                                  std::vector<char>* visible = nullptr);
 
 using KpFilter = std::function<bool(int)>;

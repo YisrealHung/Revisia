@@ -6,13 +6,17 @@
 namespace revisia {
 MapPoint::MapPoint() : obs(kfLess) {}
 
-void FrameData::buildGrid(const Camera& c) {
-  gw = c.width / kCell + 1;
-  gh = c.height / kCell + 1;
-  grid.assign(size_t(gw) * gh, {});
+void FrameData::buildGrid(const Cameras& cams) {
+  grids.assign(cams.size(), {});
+  for (size_t c = 0; c < cams.size(); ++c) {
+    grids[c].w = cams[c].width / kCell + 1;
+    grids[c].h = cams[c].height / kCell + 1;
+    grids[c].cells.resize(size_t(grids[c].w) * grids[c].h);
+  }
   for (size_t i = 0; i < kps.size(); ++i) {
+    Grid& g = grids[cam[i]];
     const int x = int(kps[i].pt.x) / kCell, y = int(kps[i].pt.y) / kCell;
-    if (kps[i].pt.x >= 0 && kps[i].pt.y >= 0 && x < gw && y < gh) grid[size_t(y) * gw + x].push_back(int(i));
+    if (kps[i].pt.x >= 0 && kps[i].pt.y >= 0 && x < g.w && y < g.h) g.cells[size_t(y) * g.w + x].push_back(int(i));
   }
 }
 
@@ -34,25 +38,35 @@ int KeyFrame::trackedPoints(int minObs) const {
 }
 
 void KeyFrameDatabase::add(KeyFrame* k) {
-  for (auto& [w, v] : k->bow) index_.try_emplace(w, kfLess).first->second.insert(k);
+  if (!in_.insert(k).second) return;
+  for (auto& [w, v] : k->bow) index_[w].push_back({k, v});
+  last_ = std::max(last_, long(k->id));
 }
 void KeyFrameDatabase::erase(KeyFrame* k) {
+  if (!in_.erase(k)) return;
   for (auto& [w, v] : k->bow) {
-    auto it = index_.find(w);
-    if (it != index_.end()) it->second.erase(k);
+    auto& e = index_[w];
+    const auto it = std::find_if(e.begin(), e.end(), [&](const Entry& x) { return x.k == k; });
+    if (it != e.end()) *it = e.back(), e.pop_back();
   }
 }
+// The map is locked meanwhile, and with a thousand keyframes there are a million entries to add up.
 std::vector<std::pair<double, KeyFrame*>> KeyFrameDatabase::query(const BowVector& b) const {
-  std::map<KeyFrame*, double, bool (*)(KeyFrame*, KeyFrame*)> s(kfLess);
+  std::vector<double> sum(size_t(last_ + 1), 0);
+  std::vector<KeyFrame*> found;
   for (auto& [w, v] : b) {
-    auto it = index_.find(w);
+    const auto it = index_.find(w);
     if (it == index_.end()) continue;
-    for (auto* k : it->second) s[k] += std::min(v, k->bow.at(w));
+    for (const Entry& e : it->second) {
+      double& s = sum[size_t(e.k->id)];
+      if (s == 0) found.push_back(e.k);
+      s += std::min(v, e.weight);
+    }
   }
   std::vector<std::pair<double, KeyFrame*>> out;
-  for (auto& [k, x] : s)
-    if (!k->bad) out.push_back({x, k});
-  std::stable_sort(out.begin(), out.end(), [](auto& a, auto& c) { return a.first > c.first; });
+  for (auto* k : found)
+    if (!k->bad) out.push_back({sum[size_t(k->id)], k});
+  std::sort(out.begin(), out.end(), [](auto& a, auto& c) { return a.first != c.first ? a.first > c.first : a.second->id < c.second->id; });
   return out;
 }
 
@@ -131,12 +145,12 @@ void Atlas::replacePoint(MapPoint* from, MapPoint* to) {
 void Atlas::refreshNormal(MapPoint* p) {
   if (p->bad || p->obs.empty()) return;
   Vec3 n(0, 0, 0);
-  for (auto& [k, i] : p->obs) n += (p->pos - k->Tcw.center()).normalized();
+  for (auto& [k, i] : p->obs) n += (p->pos - k->center(cams, i)).normalized();
   if (n.norm() > 1e-9) p->normal = n.normalized();
   auto it = p->obs.find(p->ref);
   if (it == p->obs.end()) it = p->obs.begin(), p->ref = it->first;
-  const double d = (p->pos - p->ref->Tcw.center()).norm();
-  p->dMax = d * std::pow(cfg.scale, p->ref->kps[it->second].octave);
+  const double d = (p->pos - p->ref->center(cams, it->second)).norm();
+  p->dMax = d * std::pow(cfg.scale, p->ref->kps[it->second].octave) / cams[p->ref->cam[it->second]].zoom;
   p->dMin = p->dMax / std::pow(cfg.scale, cfg.levels - 1);
 }
 void Atlas::refreshPoint(MapPoint* p) {

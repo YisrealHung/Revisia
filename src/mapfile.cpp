@@ -13,7 +13,8 @@
 #include "system.hpp"
 namespace revisia {
 namespace {
-constexpr char kMagic[9] = "REVIMAP1";
+constexpr char kMagic[9] = "REVIMAP1";      // one camera
+constexpr char kMagicRig[9] = "REVIMAP2";   // several: their number, their mounts, and the camera of every feature
 
 uint64_t fnv(const char* d, size_t n) {
   uint64_t h = 1469598103934665603ull;
@@ -66,9 +67,15 @@ struct Reader {
 };
 
 // What has to be the same for the stored features to fit the camera.
-std::vector<double> signature(const Camera& c, const Config& g) {
-  std::vector<double> v{c.fx, c.fy, c.cx, c.cy, c.baseline, double(c.width), double(c.height), double(g.levels), double(g.scale)};
-  v.insert(v.end(), c.dist.begin(), c.dist.end());
+std::vector<double> signature(const Cameras& cams, const Config& g) {
+  std::vector<double> v;
+  if (cams.size() > 1) v.push_back(double(cams.size()));
+  for (auto& c : cams) {
+    for (double x : {c.fx, c.fy, c.cx, c.cy, c.baseline, double(c.width), double(c.height), double(g.levels), double(g.scale)}) v.push_back(x);
+    v.insert(v.end(), c.dist.begin(), c.dist.end());
+    if (cams.size() > 1)
+      for (double x : {c.mount.q.x(), c.mount.q.y(), c.mount.q.z(), c.mount.q.w(), c.mount.t.x(), c.mount.t.y(), c.mount.t.z()}) v.push_back(x);
+  }
   return v;
 }
 
@@ -94,7 +101,7 @@ bool System::saveMap(const std::string& path, std::string* why) {
     });
     if (maps.empty()) return fail("there is no map with enough keyframes");
     if (why) *why = std::to_string(maps.size());
-    for (double v : signature(cam_, cfg_)) w.put(v);
+    for (double v : signature(cams_, cfg_)) w.put(v);
     w.put(uint32_t(maps.size()));
     for (auto* m : maps) {
       std::unordered_map<const KeyFrame*, int> idx;
@@ -113,6 +120,7 @@ bool System::saveMap(const std::string& path, std::string* why) {
           const auto& p = k->kps[i];
           w.put(p.pt.x), w.put(p.pt.y), w.put(p.angle), w.put(uint8_t(p.octave)), w.put(k->depth[i]);
           for (uint64_t d : k->desc[i]) w.put(d);
+          if (cams_.size() > 1) w.put(k->cam[i]);
         }
       }
       std::vector<const MapPoint*> pts;
@@ -133,7 +141,7 @@ bool System::saveMap(const std::string& path, std::string* why) {
   {
     std::ofstream f(tmp, std::ios::binary);
     const uint64_t n = w.s.size(), h = fnv(w.s.data(), w.s.size());
-    f.write(kMagic, 8).write(reinterpret_cast<const char*>(&n), 8).write(reinterpret_cast<const char*>(&h), 8);
+    f.write(cams_.size() > 1 ? kMagicRig : kMagic, 8).write(reinterpret_cast<const char*>(&n), 8).write(reinterpret_cast<const char*>(&h), 8);
     f.write(w.s.data(), std::streamsize(n));
     f.close();
     if (!f) return std::remove(tmp.c_str()), fail("cannot write " + tmp);
@@ -153,7 +161,9 @@ bool System::loadMap(const std::string& path, std::string* why) {
   char magic[8];
   uint64_t n = 0, h = 0;
   f.read(magic, 8).read(reinterpret_cast<char*>(&n), 8).read(reinterpret_cast<char*>(&h), 8);
-  if (!f || std::memcmp(magic, kMagic, 8)) return fail("not a Revisia map file");
+  const bool one = f && !std::memcmp(magic, kMagic, 8), rig = f && !std::memcmp(magic, kMagicRig, 8);
+  if (!one && !rig) return fail("not a Revisia map file");
+  if (rig != (cams_.size() > 1)) return fail("the map was made with another number of cameras");
   std::error_code e;
   if (std::filesystem::file_size(path, e) != n + 24 || e) return fail("the file is cut short or damaged");
   std::string s(n, '\0');
@@ -162,7 +172,7 @@ bool System::loadMap(const std::string& path, std::string* why) {
 
   // Read and check everything first, so that a bad file changes nothing.
   Reader r{s};
-  for (double v : signature(cam_, cfg_))
+  for (double v : signature(cams_, cfg_))
     if (std::abs(r.get<double>() - v) > 1e-6 * std::max(1.0, std::abs(v))) return fail("the map was made with other camera settings");
   std::vector<LoadedMap> maps(r.count(12));
   for (auto& m : maps) {
@@ -178,8 +188,8 @@ bool System::loadMap(const std::string& path, std::string* why) {
       if ((parent < 0) != (int(q) == m.root)) r.ok = false;
       loops.resize(r.count(4));
       for (int& o : loops) o = r.index(nk);
-      const size_t c = r.count(49);
-      d.kps.resize(c), d.depth.resize(c), d.desc.resize(c), d.uR.assign(c, -1), d.mps.assign(c, nullptr);
+      const size_t c = r.count(rig ? 50 : 49);
+      d.kps.resize(c), d.depth.resize(c), d.desc.resize(c), d.uR.assign(c, -1), d.cam.assign(c, 0), d.mps.assign(c, nullptr);
       for (size_t i = 0; i < c; ++i) {
         auto& p = d.kps[i];
         p.pt.x = r.get<float>(), p.pt.y = r.get<float>(), p.angle = r.get<float>(), p.octave = r.get<uint8_t>();
@@ -187,8 +197,10 @@ bool System::loadMap(const std::string& path, std::string* why) {
         p.size = 31 * float(std::pow(cfg_.scale, p.octave));
         d.depth[i] = r.get<float>();
         if (p.octave >= cfg_.levels || !std::isfinite(p.pt.x) || !std::isfinite(p.pt.y) || !std::isfinite(d.depth[i])) r.ok = false;
-        if (d.depth[i] > 0) d.uR[i] = float(p.pt.x - cam_.bf() / d.depth[i]);
         for (auto& x : d.desc[i]) x = r.get<uint64_t>();
+        if (rig) d.cam[i] = r.get<uint8_t>();
+        if (d.cam[i] >= cams_.size()) { r.ok = false; break; }
+        if (d.depth[i] > 0) d.uR[i] = float(p.pt.x - cams_[d.cam[i]].bf() / d.depth[i]);
       }
     }
     // Every keyframe must reach the root: a circle would hang the corrections.
@@ -224,7 +236,7 @@ bool System::loadMap(const std::string& path, std::string* why) {
       for (int i = q.start; i < q.end; ++i) {
         auto& d = m.kfs[size_t(i)].f;
         voc_.transform(d.desc, d.bow, d.fv);
-        d.buildGrid(cam_);
+        d.buildGrid(cams_);
       }
     });
     Map* map = atlas.newMap();

@@ -6,7 +6,7 @@
 #include "optimizer.hpp"
 namespace revisia {
 struct ImuCalib {
-  SE3 Tbc;            // camera -> body
+  SE3 Tbc;            // first camera -> body
   ImuNoise noise;
   double gyroWalk = 2e-5, accelWalk = 3e-3;  // random walk densities of the biases
 };
@@ -26,7 +26,7 @@ struct InertialProblem {
   struct Edge { int k1, k2; const Preintegrated* pre; };  // indices of keyframes
   std::vector<Edge> edges;
 };
-BAReport solveInertialBA(BAProblem& p, InertialProblem& q, const Camera& cam, int iterations, bool robust,
+BAReport solveInertialBA(BAProblem& p, InertialProblem& q, const Cameras& cams, int iterations, bool robust,
                          const std::atomic<bool>* stop);
 
 // Gaussian knowledge about (pose, state) from everything before the window.
@@ -40,7 +40,7 @@ struct StatePrior {
 // frame on entry and the current one (previous marginalised out) on return. Returns visual inliers.
 int optimizeInertialPose(const FrameData& f, SE3& Tcw, BodyState& s, SE3& TcwPrev, BodyState& sPrev,
                          const Preintegrated& pre, StatePrior& prior, const Vec3& gravity, const ImuCalib& calib,
-                         std::vector<char>& outlier, const Camera& cam, const Config& cfg);
+                         std::vector<char>& outlier, const Cameras& cams, const Config& cfg);
 // Dead reckoning from a body state.
 void predict(const Preintegrated& pre, const Vec3& gravity, const ImuCalib& c, const SE3& Tcw1, const BodyState& s1,
              SE3& Tcw2, BodyState& s2);

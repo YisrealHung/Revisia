@@ -15,6 +15,8 @@
 #include "orb.hpp"
 #include "stereo.hpp"
 namespace revisia {
+// second: depth in metres (CV_32F), or the right image (CV_8U) if the camera is stereo.
+struct View { cv::Mat gray, second; };
 struct TrackResult {
   bool ok = false;
   bool predicted = false;  // from the IMU alone: too few map points were seen
@@ -42,19 +44,22 @@ struct FrameLog {
 };
 struct Stats {
   int keyframes = 0, culledKf = 0, localBA = 0, localBAAborted = 0, loops = 0, merges = 0, globalBA = 0,
-      relocalized = 0, lost = 0, newMaps = 0, dropped = 0, candidates = 0, inertialBA = 0;
+      relocalized = 0, lost = 0, newMaps = 0, dropped = 0, candidates = 0, implausible = 0, inertialBA = 0;
   double localBAms = 0, localBAmsMax = 0, mapMs = 0;
 };
 
 class System {
  public:
-  System(const Config& cfg, const Camera& cam, const Vocabulary& voc);
+  // One to four cameras that expose together. Poses are those of the first one.
+  System(const Config& cfg, const Cameras& cams, const Vocabulary& voc);
+  System(const Config& cfg, const Camera& cam, const Vocabulary& voc) : System(cfg, Cameras{cam}, voc) {}
   ~System();
   void enableImu(const ImuCalib& c);  // before the first frame
   // Samples in time order; all samples up to the time of a frame must arrive before that frame.
   void addImu(double ts, const Vec3& gyro, const Vec3& accel);
-  // second: depth in metres (CV_32F), or the right image (CV_8U) if the camera is stereo.
-  TrackResult track(const cv::Mat& gray, const cv::Mat& second, double ts);
+  // One entry per camera; an empty one, or one with an empty image, is a camera that gave none this time.
+  TrackResult track(const std::vector<View>& views, double ts);
+  TrackResult track(const cv::Mat& gray, const cv::Mat& second, double ts) { return track({{gray, second}}, ts); }
   void startNewMap();  // as after a long loss; the old map stays in the Atlas
   void finish();       // wait until all queued work is done and stop the threads
   const std::vector<FrameLog>& log() const { return log_; }
@@ -73,7 +78,7 @@ class System {
 
  private:
   enum class State { NoMap, Ok, Lost };
-  Frame makeFrame(const cv::Mat& gray, const cv::Mat& second, double ts);
+  Frame makeFrame(const std::vector<View>& views, double ts);
   // tracking.cpp, all with the atlas locked
   bool initialize(Frame& f);
   bool trackMotion(Frame& f);
@@ -108,6 +113,7 @@ class System {
   bool queueEmpty();
   // loop.cpp
   struct Candidate {
+    bool implausible = false;  // would move the map more than its drift allows
     KeyFrame* km = nullptr;
     std::vector<KeyFrame*> window;
     std::vector<MapPoint*> pts;
@@ -116,8 +122,10 @@ class System {
   };
   void loopLoop();
   void recognize(KeyFrame* ka);
-  bool alignCandidate(KeyFrame* ka, KeyFrame* km, Candidate& c);
-  int refineInWindow(KeyFrame* ka, const Candidate& c, SE3& Tam, float radius);
+  // These let tracking in between, so the map may change a little under them.
+  bool alignCandidate(Atlas::Lock& lk, KeyFrame* ka, KeyFrame* km, Candidate& c);
+  bool plausible(const KeyFrame* ka, const Candidate& c, double slack = 1) const;
+  int refineInWindow(Atlas::Lock& lk, KeyFrame* ka, const Candidate& c, SE3& Tam, float radius);
   int countInWindow(KeyFrame* k, const Candidate& c, const SE3& T);
   void closeLoop(KeyFrame* ka, Candidate& c);
   void mergeMaps(KeyFrame* ka, Candidate& c);
@@ -130,15 +138,18 @@ class System {
   void event(const std::string& s);
 
   Config cfg_;
-  Camera cam_;
+  Cameras cams_;
   const Vocabulary& voc_;
-  OrbExtractor orb_, orbRight_;
+  std::vector<OrbExtractor> orb_, orbRight_;  // per camera: they run at the same time
   State state_ = State::NoMap;
   Frame last_;
   std::deque<MapPoint> temporary_;  // localizeOnly: points of last_ from its depth, in no map (ref is null)
   FrameDiag diag_;
   SE3 velocity_;
   bool hasVelocity_ = false;
+  long localStamp_ = 0;
+  double travelled_ = 0, turned_ = 0;
+  int odometry_ = 0;
   long frameId_ = 0, lastKfFrame_ = 0, lastRelocFrame_ = -1000;
   double lostSince_ = 0;
   std::vector<FrameLog> log_;

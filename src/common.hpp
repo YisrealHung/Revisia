@@ -74,11 +74,43 @@ struct Camera {
     return j;
   }
   bool inImage(double u, double v) const { return u >= 0 && v >= 0 && u < width && v < height; }
+
+  double zMin = 0.3, zMax = 40;  // [own] metres; stereo looks for depths in between
+
+  // [own] Several cameras fixed to each other. The pose Tcw of a frame is that of the first camera, whose
+  // coordinates are those of the rig; `mount` maps them into this camera.
+  void setMount(const SE3& T) {
+    mount = T;
+    turn = T.q.toRotationMatrix();
+    first = false;
+  }
+  SE3 mount;
+  double zoom = 1;  // focal length relative to the first camera: how much larger things look
+  Mat3 turn = Mat3::Identity();
+  bool first = true;
+  Vec3 fromRig(const Vec3& p) const { return first ? p : Vec3(turn * p + mount.t); }
+  Vec3 toRig(const Vec3& p) const { return first ? p : Vec3(turn.transpose() * (p - mount.t)); }
+  SE3 pose(const SE3& Tcw) const { return first ? Tcw : mount * Tcw; }
+  Vec3 center(const SE3& Tcw) const { return first ? Tcw.center() : Vec3(Tcw.q.conjugate() * (toRig(Vec3::Zero()) - Tcw.t)); }
+  // d(u, v, uR) / d(rig point)
+  Mat3 rigJacobian(const Vec3& p) const {
+    return first ? projectJacobian(p) : Mat3(projectJacobian(fromRig(p)) * turn);
+  }
 };
+using Cameras = std::vector<Camera>;
+// Twc: the poses of the cameras in any frame common to them.
+inline Cameras makeRig(Cameras cams, const std::vector<SE3>& Twc) {
+  for (size_t c = 1; c < cams.size(); ++c) {
+    cams[c].setMount(Twc[c].inverse() * Twc[0]);
+    cams[c].zoom = cams[c].fx / cams[0].fx;
+  }
+  return cams;
+}
 
 struct Config {
   // Features
-  int features = 1000;         // [A]
+  int features = 1000;         // [A] per camera
+  int featuresTotal = 2000;    // [own] shared by all cameras, so that several stay fast enough
   int levels = 8;              // [A]
   float scale = 1.2f;          // [A]
   int cornersPerCell = 5;      // [A]
@@ -91,11 +123,13 @@ struct Config {
   float ratioGuided = 0.85f;   // [own]
   // Depth
   double closeFactor = 40;     // [B] close if depth < 40 baselines
-  int closeTracked = 100;      // [B] tau_t
+  int closeTracked = 100;      // [B] tau_t, over all cameras
   int closeCreatable = 70;     // [B] tau_c
   int initMinDepthPoints = 300;  // [own]
   // Stereo
-  double stereoMinDepth = 0.3, stereoMaxDepth = 40;  // [own] metres
+  bool stereoByRow = true;          // [own] search the patch along the row instead of matching features of both images
+  int stereoRowLevel = 4;           // the coarsest search is done at this scale level or the feature's own
+  float stereoRowRatio = 0.8f;      // (1 - best score) / (1 - score of the best other place)
   int stereoSearch = 4;               // [own] pixels at the scale level, around the matched corner
   int stereoFinerLevels = 4;          // [own] the last refinement is done this many levels below that of the feature
   float stereoMinGradient = 4;        // [own] mean squared slope along the row, grey levels per pixel
@@ -133,6 +167,10 @@ struct Config {
   int placeVerifyMatches = 30; // [own]
   int placeVerifyKeyFrames = 3;   // [C]
   int placeVerifyMaxFails = 2;    // [C]
+  // [own] A loop may not correct more than the drift that the way since then can have caused: repeated
+  // things such as shelves look alike, however well they match.
+  double loopDrift = 0.03, loopDriftBase = 0.2;             // metres per metre, metres
+  double loopTurn = 0.03, loopTurnBase = 3, loopTurnWay = 0.1;  // degrees per degree turned, degrees, degrees per metre
   double placeMaxTilt = 2.0;   // [own] degrees; [C]: roll and pitch below a threshold
   int maxInertialFullBA = 150; // [own] keyframes; [C]: full inertial BA only below a threshold
   bool loopClosing = true;

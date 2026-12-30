@@ -10,7 +10,9 @@ using Mat36 = Eigen::Matrix<double, 3, 6>;
 using Mat63 = Eigen::Matrix<double, 6, 3>;
 namespace {
 // Residual (observed - predicted) in pixels; the third row is zero without depth.
-bool residual(const Camera& cam, const Vec3& pc, double u, double v, double ur, Vec3& r) {
+// The point is in rig coordinates.
+bool residual(const Camera& cam, const Vec3& pr, double u, double v, double ur, Vec3& r) {
+  const Vec3 pc = cam.fromRig(pr);
   if (pc.z() < 0.02) return false;
   r = Vec3(u, v, ur) - cam.project(pc);
   if (ur < 0) r.z() = 0;
@@ -30,7 +32,7 @@ Mat36 poseJacobian(const Mat3& jp, const Vec3& pc) {  // d projection / d (rotat
 }
 }  // namespace
 
-int optimizePose(const FrameData& f, SE3& T, std::vector<char>& outlier, const Camera& cam, const Config& cfg) {
+int optimizePose(const FrameData& f, SE3& T, std::vector<char>& outlier, const Cameras& cams, const Config& cfg) {
   outlier.assign(f.kps.size(), 0);
   std::vector<int> id;
   std::vector<double> info;
@@ -45,13 +47,13 @@ int optimizePose(const FrameData& f, SE3& T, std::vector<char>& outlier, const C
       if (outlier[i]) continue;
       const Vec3 pc = P * f.mps[i]->pos;
       Vec3 r;
-      if (!residual(cam, pc, f.kps[i].pt.x, f.kps[i].pt.y, f.uR[i], r)) { c += 100; continue; }
+      if (!residual(cams[f.cam[i]], pc, f.kps[i].pt.x, f.kps[i].pt.y, f.uR[i], r)) { c += 100; continue; }
       const double lim = chiLimit(f.uR[i]);
       double w = 1;
       const double x = info[n] * r.squaredNorm();
       c += robust ? huber(x, lim, w) : x;
       if (!H) continue;
-      Mat3 jp = cam.projectJacobian(pc);
+      Mat3 jp = cams[f.cam[i]].rigJacobian(pc);
       if (f.uR[i] < 0) jp.row(2).setZero();
       const Mat36 J = poseJacobian(jp, pc);
       H->noalias() += w * info[n] * J.transpose() * J;
@@ -86,7 +88,7 @@ int optimizePose(const FrameData& f, SE3& T, std::vector<char>& outlier, const C
     for (size_t n = 0; n < id.size(); ++n) {
       const int i = id[n];
       Vec3 r;
-      const bool ok = residual(cam, T * f.mps[i]->pos, f.kps[i].pt.x, f.kps[i].pt.y, f.uR[i], r) &&
+      const bool ok = residual(cams[f.cam[i]], T * f.mps[i]->pos, f.kps[i].pt.x, f.kps[i].pt.y, f.uR[i], r) &&
                       info[n] * r.squaredNorm() < chiLimit(f.uR[i]);
       outlier[i] = !ok;
       inliers += ok;
@@ -124,7 +126,7 @@ void BAProblem::build(const std::vector<KeyFrame*>& opt, const std::vector<KeyFr
           if (!allowFixed || !allowFixed(k)) continue;
           add(k, true);
         }
-        obs.push_back({k->index, int(pts.size()), k->kps[i].pt.x, k->kps[i].pt.y, k->uR[i],
+        obs.push_back({k->index, int(pts.size()), k->cam[i], k->kps[i].pt.x, k->kps[i].pt.y, k->uR[i],
                        info[size_t(k->kps[i].octave)], false});
       }
       if (obs.size() - first < 2) { obs.resize(first); continue; }  // a single view adds nothing
@@ -133,7 +135,7 @@ void BAProblem::build(const std::vector<KeyFrame*>& opt, const std::vector<KeyFr
     }
 }
 
-BAReport solveBA(BAProblem& p, const Camera& cam, int iterations, bool robust, const std::atomic<bool>* stop,
+BAReport solveBA(BAProblem& p, const Cameras& cams, int iterations, bool robust, const std::atomic<bool>* stop,
                  BAExtra* extra) {
   BAReport rep;
   std::vector<int> var(p.kfs.size(), -1);
@@ -151,7 +153,7 @@ BAReport solveBA(BAProblem& p, const Camera& cam, int iterations, bool robust, c
     for (auto& o : p.obs) {
       if (o.out) continue;
       Vec3 r;
-      if (!residual(cam, T[o.k] * X[o.p], o.u, o.v, o.ur, r)) { c += 1000; continue; }
+      if (!residual(cams[o.cam], T[o.k] * X[o.p], o.u, o.v, o.ur, r)) { c += 1000; continue; }
       const double x = o.info * r.squaredNorm();
       c += robust ? huber(x, chiLimit(o.ur), w) : x;
     }
@@ -182,11 +184,11 @@ BAReport solveBA(BAProblem& p, const Camera& cam, int iterations, bool robust, c
         if (o.out) continue;
         const Vec3 pc = R[o.k] * p.X[o.p] + p.T[o.k].t;
         Vec3 r;
-        if (!residual(cam, pc, o.u, o.v, o.ur, r)) continue;
+        if (!residual(cams[o.cam], pc, o.u, o.v, o.ur, r)) continue;
         double w = 1;
         if (robust) huber(o.info * r.squaredNorm(), chiLimit(o.ur), w);
         w *= o.info;
-        Mat3 jc = cam.projectJacobian(pc);
+        Mat3 jc = cams[o.cam].rigJacobian(pc);
         if (o.ur < 0) jc.row(2).setZero();
         const Mat3 Jp = jc * R[o.k];
         Hp[o.p].noalias() += w * Jp.transpose() * Jp;
@@ -278,10 +280,10 @@ BAReport solveBA(BAProblem& p, const Camera& cam, int iterations, bool robust, c
   return rep;
 }
 
-void markOutliers(BAProblem& p, const Camera& cam) {
+void markOutliers(BAProblem& p, const Cameras& cams) {
   for (auto& o : p.obs) {
     Vec3 r;
-    o.out = !residual(cam, p.T[o.k] * p.X[o.p], o.u, o.v, o.ur, r) || o.info * r.squaredNorm() > chiLimit(o.ur);
+    o.out = !residual(cams[o.cam], p.T[o.k] * p.X[o.p], o.u, o.v, o.ur, r) || o.info * r.squaredNorm() > chiLimit(o.ur);
   }
 }
 
@@ -385,7 +387,7 @@ bool alignRigid(const std::vector<Vec3>& a, const std::vector<Vec3>& b, SE3& T) 
   return true;
 }
 
-int optimizeBidirectional(SE3& T, std::vector<BiObs>& obs, const Camera& cam) {
+int optimizeBidirectional(SE3& T, std::vector<BiObs>& obs, const Cameras& cams) {
   auto point = [&](const BiObs& o, const SE3& P) { return o.reverse ? o.Tw * (P.inverse() * o.X) : P * o.X; };
   auto cost = [&](const SE3& P, Mat6* H, Vec6* b) {
     double c = 0;
@@ -394,11 +396,11 @@ int optimizeBidirectional(SE3& T, std::vector<BiObs>& obs, const Camera& cam) {
       if (o.out) continue;
       const Vec3 pc = point(o, P);
       Vec3 r;
-      if (!residual(cam, pc, o.u, o.v, o.ur, r)) { c += 100; continue; }
+      if (!residual(cams[o.cam], pc, o.u, o.v, o.ur, r)) { c += 100; continue; }
       double w = 1;
       c += huber(o.info * r.squaredNorm(), chiLimit(o.ur), w);
       if (!H) continue;
-      Mat3 jc = cam.projectJacobian(pc);
+      Mat3 jc = cams[o.cam].rigJacobian(pc);
       if (o.ur < 0) jc.row(2).setZero();
       Mat36 J;
       if (!o.reverse) J = poseJacobian(jc, pc);
@@ -435,7 +437,7 @@ int optimizeBidirectional(SE3& T, std::vector<BiObs>& obs, const Camera& cam) {
     inliers = 0;
     for (auto& o : obs) {
       Vec3 r;
-      o.out = !residual(cam, point(o, T), o.u, o.v, o.ur, r) || o.info * r.squaredNorm() > chiLimit(o.ur);
+      o.out = !residual(cams[o.cam], point(o, T), o.u, o.v, o.ur, r) || o.info * r.squaredNorm() > chiLimit(o.ur);
       inliers += !o.out && !o.reverse;
     }
     if (inliers < 6) break;

@@ -1,6 +1,7 @@
 // Copyright 2026 Revisia contributors. SPDX-License-Identifier: Apache-2.0
 // revisia_run FOLDER RIG VOCAB OUT [--fast] [--sync] [--trace] [--no-loop] [--no-gba] [--split T] [--max N]
-//   [--load MAP] [--localize] [--save MAP] [--stereo]
+//   [--load MAP] [--localize] [--save MAP] [--stereo] [--features N]
+// RIG describes one camera, or up to four: see dataset.hpp.
 // Frames are fed at camera speed unless --fast or --sync is given.
 #include <chrono>
 #include <cstdio>
@@ -31,8 +32,11 @@ int main(int argc, char** argv) {
     else if (a == "--trace") cfg.trace = true;
     else if (a == "--stereo") stereo = true;
     else if (a == "--no-loop") cfg.loopClosing = false;
+    else if (a == "--stereo-features") cfg.stereoByRow = false;
+    else if (a == "--loop-drift" && i + 1 < argc) cfg.loopDrift = std::stod(argv[++i]);
     else if (a == "--no-gba") cfg.globalBA = false;
     else if (a == "--kf-min-obs" && i + 1 < argc) cfg.kfRefMinObs = std::stoi(argv[++i]);
+    else if (a == "--features" && i + 1 < argc) cfg.features = std::stoi(argv[++i]), cfg.featuresTotal = 4 * cfg.features;
     else if (a == "--split" && i + 1 < argc) split = std::stod(argv[++i]);
     else if (a == "--load" && i + 1 < argc) loadPath = argv[++i];
     else if (a == "--save" && i + 1 < argc) savePath = argv[++i];
@@ -44,18 +48,13 @@ int main(int argc, char** argv) {
     return std::fprintf(stderr, "--localize needs --load and does not change the map, so --save is of no use\n"), 2;
   Rig rig;
   revisia::Vocabulary voc;
-  if (!readRig(argv[2], rig)) return std::fprintf(stderr, "cannot read %s\n", argv[2]), 1;
-  if (stereo) {
-    rig.cam.stereo = true;
-    cfg.stereoMinDepth = rig.zMin, cfg.stereoMaxDepth = rig.zMax;
-    for (double k : rig.cam.dist)
-      if (k != 0) return std::fprintf(stderr, "--stereo needs rectified images, so the distortion must be 0\n"), 1;
-  }
+  why = readRig(argv[2], argv[1], stereo, rig);
+  if (!why.empty()) return std::fprintf(stderr, "%s\n", why.c_str()), 1;
   if (!voc.load(argv[3])) return std::fprintf(stderr, "cannot read vocabulary %s\n", argv[3]), 1;
-  auto data = readTum(argv[1], stereo);
+  auto data = readImages(rig);
   if (data.size() > maxN) data.resize(maxN);
   if (data.empty()) return std::fprintf(stderr, "no images in %s\n", argv[1]), 1;
-  revisia::System sys(cfg, rig.cam, voc);
+  revisia::System sys(cfg, rig.cams, voc);
   if (!loadPath.empty()) {
     const auto t = Clock::now();
     if (!sys.loadMap(loadPath, &why)) return std::fprintf(stderr, "cannot load the map: %s\n", why.c_str()), 1;
@@ -63,14 +62,13 @@ int main(int argc, char** argv) {
   }
   std::vector<double> ms;
   int late = 0, tracked = 0;
-  using Img = std::pair<cv::Mat, cv::Mat>;
-  const auto load = [&](size_t i) { Img p; if (!readPair(data[i], rig, p.first, p.second)) p = {}; return p; };
+  const auto load = [&](size_t i) { return readViews(data[i], rig); };
   auto next = std::async(std::launch::async, load, size_t(0));
   const auto start = Clock::now();
   for (size_t i = 0; i < data.size(); ++i) {
-    const Img img = next.get();
+    const auto img = next.get();
     if (i + 1 < data.size()) next = std::async(std::launch::async, load, i + 1);
-    if (img.first.empty()) continue;
+    if (std::all_of(img.begin(), img.end(), [](auto& v) { return v.gray.empty(); })) continue;
     if (!fast) {
       const auto due = start + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(data[i].ts - data[0].ts));
       if (Clock::now() > due + std::chrono::milliseconds(33)) ++late;
@@ -78,7 +76,7 @@ int main(int argc, char** argv) {
     }
     if (split > 0 && data[i].ts - data[0].ts >= split) sys.startNewMap(), split = -1;
     const auto t = Clock::now();
-    tracked += sys.track(img.first, img.second, data[i].ts).ok;
+    tracked += sys.track(img, data[i].ts).ok;
     ms.push_back(since(t));
   }
   const double wall = since(start) / 1000;
@@ -146,6 +144,7 @@ int main(int argc, char** argv) {
   }
   std::sort(holds.rbegin(), holds.rend());
   for (size_t i = 0; i < std::min<size_t>(8, holds.size()); ++i) std::printf("%s\n", holds[i].second.c_str());
+  std::printf("implausible places rejected %d\n", s.implausible);
   std::printf("candidates %d loops %d merges %d full BA %d lost %d relocalized %d new maps %d dropped %d\n", s.candidates,
               s.loops, s.merges, s.globalBA, s.lost, s.relocalized, s.newMaps, s.dropped);
 }

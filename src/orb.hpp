@@ -9,6 +9,7 @@ namespace revisia {
 class OrbExtractor {
  public:
   explicit OrbExtractor(const Config& c);
+  std::vector<cv::Mat> makePyramid(const cv::Mat& gray) const;
   void extract(const cv::Mat& gray, std::vector<cv::KeyPoint>& kps, std::vector<Desc>& desc,
                std::vector<cv::Mat>* pyramid = nullptr);
 

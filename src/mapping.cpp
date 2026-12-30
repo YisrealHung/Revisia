@@ -92,27 +92,45 @@ void System::triangulate(KeyFrame* k) {  // [A] Sec. VI-C
     Atlas::Lock lk(atlas, __func__, __LINE__);  // per neighbour, so that tracking can get in between
     KeyFrame* o = nb[n];
     if (o->bad || !o->processed) continue;
-    const SE3 Tok = o->Tcw * k->Tcw.inverse();  // k camera -> o camera
-    if (Tok.t.norm() < cam_.baseline) continue;  // [own] shorter than the depth baseline
-    const Mat3 E = skew(Tok.t) * Tok.q.toRotationMatrix();
+    // Any camera of k may see what any camera of o saw.
+    const size_t nc = cams_.size();
+    std::vector<SE3> Tk, To, Wk, Wo;  // world -> camera and back
+    for (auto& cam : cams_) {
+      Tk.push_back(cam.pose(k->Tcw)), To.push_back(cam.pose(o->Tcw));
+      Wk.push_back(Tk.back().inverse()), Wo.push_back(To.back().inverse());
+    }
+    std::vector<Mat3> Es(nc * nc);
+    std::vector<char> apart(nc * nc, 0);
+    for (size_t a = 0; a < nc; ++a)
+      for (size_t b = 0; b < nc; ++b) {
+        const SE3 Tba = To[b] * Wk[a];
+        if (Tba.t.norm() < cams_[a].baseline) continue;  // [own] shorter than the depth baseline
+        apart[a * nc + b] = 1;
+        Es[a * nc + b] = skew(Tba.t) * Tba.q.toRotationMatrix();
+      }
+    if (std::count(apart.begin(), apart.end(), 1) == 0) continue;
     const auto sigma2 = [&](const cv::KeyPoint& kp) { return std::pow(cfg_.scale, 2.0 * kp.octave); };
     const auto epipolar = [&](int i, int j) {
-      const Vec3 l = E * cam_.ray(k->kps[i].pt.x, k->kps[i].pt.y);
-      const Vec3 b = cam_.ray(o->kps[j].pt.x, o->kps[j].pt.y);
-      const double den = std::pow(l.x() / cam_.fx, 2) + std::pow(l.y() / cam_.fy, 2);
+      const Camera &ci = cams_[k->cam[i]], &cj = cams_[o->cam[j]];
+      const size_t pair = k->cam[i] * nc + o->cam[j];
+      if (!apart[pair]) return false;
+      const Vec3 l = Es[pair] * ci.ray(k->kps[i].pt.x, k->kps[i].pt.y);
+      const Vec3 b = cj.ray(o->kps[j].pt.x, o->kps[j].pt.y);
+      const double den = std::pow(l.x() / cj.fx, 2) + std::pow(l.y() / cj.fy, 2);
       return den > 0 && std::pow(b.dot(l), 2) / den < kChi1 * sigma2(o->kps[j]);
     };
     const auto m = searchByBow(*k, *o, free(k), free(o), cfg_.hammingStrict, 0.9f, epipolar);
-    const SE3 Twk = k->Tcw.inverse(), Two = o->Tcw.inverse();
     for (auto& [i, j] : m) {
-      const Vec3 a = cam_.ray(k->kps[i].pt.x, k->kps[i].pt.y), b = cam_.ray(o->kps[j].pt.x, o->kps[j].pt.y);
+      const size_t ci = k->cam[i], cj = o->cam[j];
+      const SE3 &Twk = Wk[ci], &Two = Wo[cj];
+      const Vec3 a = cams_[ci].ray(k->kps[i].pt.x, k->kps[i].pt.y), b = cams_[cj].ray(o->kps[j].pt.x, o->kps[j].pt.y);
       const double c = (Twk.q * a).normalized().dot((Two.q * b).normalized());
       Vec3 X;
       if (c < 0.9998) {  // [own] at least 1.15 degrees of parallax
         Eigen::Matrix4d A;
         Eigen::Matrix<double, 3, 4> P1, P2;
-        P1 << k->Tcw.q.toRotationMatrix(), k->Tcw.t;
-        P2 << o->Tcw.q.toRotationMatrix(), o->Tcw.t;
+        P1 << Tk[ci].q.toRotationMatrix(), Tk[ci].t;
+        P2 << To[cj].q.toRotationMatrix(), To[cj].t;
         A.row(0) = a.x() * P1.row(2) - P1.row(0);
         A.row(1) = a.y() * P1.row(2) - P1.row(1);
         A.row(2) = b.x() * P2.row(2) - P2.row(0);
@@ -120,20 +138,21 @@ void System::triangulate(KeyFrame* k) {  // [A] Sec. VI-C
         const Eigen::Vector4d h = Eigen::JacobiSVD<Eigen::Matrix4d>(A, Eigen::ComputeFullV).matrixV().col(3);
         if (std::abs(h[3]) < 1e-12) continue;
         X = h.head<3>() / h[3];
-      } else if (k->depth[i] > 0) X = Twk * k->unproject(cam_, i);  // far point, now seen twice
-      else if (o->depth[j] > 0) X = Two * o->unproject(cam_, j);
+      } else if (k->depth[i] > 0) X = k->Tcw.inverse() * k->unproject(cams_, i);  // far point, now seen twice
+      else if (o->depth[j] > 0) X = o->Tcw.inverse() * o->unproject(cams_, j);
       else continue;
       const auto good = [&](const KeyFrame* f, int q) {
-        const Vec3 pc = f->Tcw * X;
+        const Camera& cam = cams_[f->cam[q]];
+        const Vec3 pc = cam.fromRig(f->Tcw * X);
         if (pc.z() < 0.05) return false;
-        Vec3 r = Vec3(f->kps[q].pt.x, f->kps[q].pt.y, f->uR[q]) - cam_.project(pc);
+        Vec3 r = Vec3(f->kps[q].pt.x, f->kps[q].pt.y, f->uR[q]) - cam.project(pc);
         if (f->uR[q] < 0) r.z() = 0;
         return r.squaredNorm() < (f->uR[q] < 0 ? kChi2 : kChi3) * sigma2(f->kps[q]);
       };
       if (!good(k, i) || !good(o, j)) continue;
       // The change of distance must agree with the change of scale level.
       const double rd = (X - Two.t).norm() / (X - Twk.t).norm();
-      const double rs = std::pow(cfg_.scale, k->kps[i].octave - o->kps[j].octave);
+      const double rs = std::pow(cfg_.scale, k->kps[i].octave - o->kps[j].octave) * cams_[cj].zoom / cams_[ci].zoom;
       const double lim = 1.5 * cfg_.scale;  // [own]
       if (rd * lim < rs || rd > rs * lim) continue;
       MapPoint* p = atlas.createPoint(X, k, i);
@@ -148,7 +167,7 @@ int System::fuse(KeyFrame* k, const std::vector<MapPoint*>& pts, float radius, b
   std::vector<MapPoint*> todo;
   for (auto* p : pts)
     if (p && !p->bad && !p->obs.count(k)) todo.push_back(p);
-  const auto m = searchProjected(*k, k->Tcw, todo, cam_, cfg_, {radius, cfg_.hammingStrict, 1.f, false});
+  const auto m = searchProjected(*k, k->Tcw, todo, cams_, cfg_, {radius, cfg_.hammingStrict, 1.f, false});
   int n = 0;
   for (size_t i = 0; i < m.size(); ++i) {
     if (m[i] < 0 || todo[i]->bad) continue;
@@ -206,11 +225,11 @@ void System::localBA(KeyFrame* k) {  // [A] Sec. VI-D, [B] eq. 4
     }
   }
   const double t0 = nowMs();
-  auto r = solveBA(p, cam_, 5, true, &stopBA_);
-  markOutliers(p, cam_);
+  auto r = solveBA(p, cams_, 5, true, &stopBA_);
+  markOutliers(p, cams_);
   if (!r.aborted) {
-    r = solveBA(p, cam_, 10, false, &stopBA_);
-    markOutliers(p, cam_);
+    r = solveBA(p, cams_, 10, false, &stopBA_);
+    markOutliers(p, cams_);
   }
   const double ms = nowMs() - t0;
   ++stats.localBA;

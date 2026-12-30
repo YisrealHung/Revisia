@@ -23,7 +23,7 @@ struct MapPoint {
   Vec3 pos{0, 0, 0};
   Vec3 normal{0, 0, 1};               // mean viewing direction
   Desc desc{};                        // observed descriptor closest to all others
-  double dMin = 0, dMax = 0;          // distances where the ORB scale levels can see it
+  double dMin = 0, dMax = 0;          // distances where the ORB scale levels of the first camera can see it
   std::map<KeyFrame*, int, bool (*)(KeyFrame*, KeyFrame*)> obs;
   KeyFrame* ref = nullptr;
   Map* map = nullptr;
@@ -31,6 +31,7 @@ struct MapPoint {
   long firstKf = 0, lastSeenKf = 0;  // newest keyframe id when created / when last tracked
   bool bad = false;
   long mark = 0;       // scratch for BAProblem::build, valid under the lock
+  long taken = 0;      // the same for System::trackLocalMap
   MapPoint* replaced = nullptr;
   MapPoint();
 };
@@ -38,7 +39,8 @@ struct MapPoint {
 // What a frame and a keyframe have in common.
 struct FrameData {
   double ts = 0;
-  std::vector<cv::KeyPoint> kps;  // undistorted positions
+  std::vector<cv::KeyPoint> kps;  // undistorted positions, camera after camera
+  std::vector<uint8_t> cam;       // which camera saw each
   std::vector<float> uR, depth;   // < 0 without depth
   std::vector<Desc> desc;
   std::vector<MapPoint*> mps;
@@ -46,24 +48,27 @@ struct FrameData {
   BowVector bow;
   FeatureVector fv;
   static constexpr int kCell = 16;
-  int gw = 0, gh = 0;
-  std::vector<std::vector<int>> grid;
-  void buildGrid(const Camera& c);
+  struct Grid { int w = 0, h = 0; std::vector<std::vector<int>> cells; };
+  std::vector<Grid> grids;  // per camera
+  void buildGrid(const Cameras& cams);
   template <class F>
-  void forArea(double u, double v, double r, int lo, int hi, F&& f) const {
-    const int x0 = std::max(0, int((u - r) / kCell)), x1 = std::min(gw - 1, int((u + r) / kCell));
-    const int y0 = std::max(0, int((v - r) / kCell)), y1 = std::min(gh - 1, int((v + r) / kCell));
+  void forArea(size_t c, double u, double v, double r, int lo, int hi, F&& f) const {
+    const Grid& g = grids[c];
+    const int x0 = std::max(0, int((u - r) / kCell)), x1 = std::min(g.w - 1, int((u + r) / kCell));
+    const int y0 = std::max(0, int((v - r) / kCell)), y1 = std::min(g.h - 1, int((v + r) / kCell));
     for (int y = y0; y <= y1; ++y)
       for (int x = x0; x <= x1; ++x)
-        for (int i : grid[size_t(y) * gw + x]) {
+        for (int i : g.cells[size_t(y) * g.w + x]) {
           const auto& k = kps[i];
           if (k.octave < lo || k.octave > hi) continue;
           if (std::abs(k.pt.x - u) < r && std::abs(k.pt.y - v) < r) f(i);
         }
   }
-  Vec3 unproject(const Camera& c, int i) const {  // camera coordinates, needs depth
-    return c.ray(kps[i].pt.x, kps[i].pt.y) * double(depth[i]);
+  Vec3 unproject(const Cameras& cams, int i) const {  // rig coordinates, needs depth
+    const Camera& c = cams[cam[i]];
+    return c.toRig(c.ray(kps[i].pt.x, kps[i].pt.y) * double(depth[i]));
   }
+  Vec3 center(const Cameras& cams, int i) const { return cams[cam[i]].center(Tcw); }  // of the camera that saw i
 };
 
 struct Frame : FrameData {
@@ -81,6 +86,10 @@ struct KeyFrame : FrameData {
   KeyFrame* parent = nullptr;
   std::set<KeyFrame*> children, loopEdges;
   bool bad = false, processed = false;
+  // Way and turning since tracking began, in metres and degrees. Comparable only between keyframes with the
+  // same `odometry`: each start and each relocalisation begins a new one.
+  double travelled = 0, turned = 0;
+  int odometry = -1;
   int hold = 0;    // > 0 while another thread needs it
   long mark = 0;   // scratch for BAProblem::build, valid under the lock
   int index = 0;
@@ -119,7 +128,10 @@ class KeyFrameDatabase {
   std::vector<std::pair<double, KeyFrame*>> query(const BowVector& b) const;  // best first
 
  private:
-  std::unordered_map<int, std::set<KeyFrame*, bool (*)(KeyFrame*, KeyFrame*)>> index_;
+  struct Entry { KeyFrame* k; float weight; };
+  std::unordered_map<int, std::vector<Entry>> index_;
+  std::unordered_set<KeyFrame*> in_;
+  long last_ = -1;  // highest id
 };
 
 class Atlas {
@@ -135,6 +147,10 @@ class Atlas {
       while (a_.trackingWaits > 0) std::this_thread::sleep_for(std::chrono::microseconds(20));  // tracking goes first
       l_.lock();
       t_ = Clock::now();
+    }
+    void give(int line) {  // in the middle of long work: let tracking in if it waits
+      if (a_.trackingWaits > 0) unlock(), lock();
+      key_.second = line;
     }
     void unlock() {
       const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t_).count();
@@ -156,7 +172,7 @@ class Atlas {
   Map* active = nullptr;
   KeyFrameDatabase db;
   Config cfg;
-  Camera cam;
+  Cameras cams;
 
   Map* newMap();
   void dropMap(Map* m);
